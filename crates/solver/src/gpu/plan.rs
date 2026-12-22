@@ -186,6 +186,12 @@ pub struct GpuPlan {
     /// First-layer card groups of a grouped plan, in sweep order (empty when
     /// resident).
     pub groups: Vec<Vec<u8>>,
+    /// Per-sweep (`0` = root, `1..=G` = groups) element counts when paged
+    /// (empty when resident).
+    pub sweep_ft_len: Vec<[usize; 2]>,
+    pub sweep_rv_len: Vec<[usize; 2]>,
+    /// Per-node sweep index when paged (empty when resident).
+    pub node_sweep: Vec<u16>,
 
     // Per-hand arrays.
     pub hand_c1: [Vec<u32>; 2],
@@ -647,6 +653,9 @@ impl GpuPlan {
             children_len: spot.tree.children.len(),
             sweeps,
             groups: Vec::new(),
+            sweep_ft_len: Vec::new(),
+            sweep_rv_len: Vec::new(),
+            node_sweep: Vec::new(),
             hand_c1,
             hand_c2,
             hand_mask,
@@ -886,6 +895,43 @@ impl GpuPlan {
         Ok(())
     }
 
+    /// Reassign `node_data_off` so every sweep `s = 0..sweeps.len()` packs its
+    /// action nodes starting at offset `0` (group-local offsets for pinned-RAM
+    /// double-buffered ring-buffer paging; zero CUDA kernel changes).
+    pub fn assign_paged_offsets(&mut self, spot: &Spot) {
+        let ns = self.sweeps.len();
+        let mut sweep_ft_len = vec![[0usize; 2]; ns];
+        let mut sweep_rv_len = vec![[0usize; 2]; ns];
+        let mut node_sweep = vec![u16::MAX; self.num_nodes];
+        self.node_data_off.fill(u64::MAX);
+        let rc = self.river_compact;
+        for (s, sw) in self.sweeps.iter().enumerate() {
+            for ls in &sw.levels {
+                let start = ls.action.start as usize;
+                let end = start + ls.action.count as usize;
+                for &ni_u32 in &self.action_nodes[start..end] {
+                    let ni = ni_u32 as usize;
+                    let node = &spot.tree.nodes[ni];
+                    let p = node.player as usize;
+                    let len = node.num_children as usize * self.nh[p];
+                    node_sweep[ni] = s as u16;
+                    if rc && node.street >= 2 {
+                        let off = sweep_rv_len[s][p];
+                        sweep_rv_len[s][p] += len;
+                        self.node_data_off[ni] = off as u64;
+                    } else {
+                        let off = sweep_ft_len[s][p];
+                        sweep_ft_len[s][p] += len;
+                        self.node_data_off[ni] = off as u64;
+                    }
+                }
+            }
+        }
+        self.sweep_ft_len = sweep_ft_len;
+        self.sweep_rv_len = sweep_rv_len;
+        self.node_sweep = node_sweep;
+    }
+
     /// `build_with` + `regroup` with the plan's own layout.
     pub fn build_grouped(
         spot: &Spot,
@@ -1091,6 +1137,46 @@ impl HuLayout {
             num_roots,
             nh: plan.nh,
         }
+    }
+
+    /// Per-segment (`0` = root, `1..=52` = card `c + 1`) action-node element
+    /// counts split by flop/turn vs river for exact paged ring-buffer sizing.
+    pub fn segment_arena_elements(
+        &self,
+        spot: &Spot,
+        plan: &GpuPlan,
+    ) -> ([u64; 2], [u64; 2], [[u64; 2]; 52], [[u64; 2]; 52]) {
+        let mut root_ft = [0u64; 2];
+        let mut root_rv = [0u64; 2];
+        let mut card_ft = [[0u64; 2]; 52];
+        let mut card_rv = [[0u64; 2]; 52];
+        let rc = plan.river_compact;
+        for (ni, node) in spot.tree.nodes.iter().enumerate() {
+            if self.level[ni] == u32::MAX || node.kind != KIND_ACTION {
+                continue;
+            }
+            let p = node.player as usize;
+            let elems = node.num_children as u64 * self.nh[p] as u64;
+            let is_rv = rc && node.street >= 2;
+            match self.seg[ni] {
+                0 => {
+                    if is_rv {
+                        root_rv[p] += elems;
+                    } else {
+                        root_ft[p] += elems;
+                    }
+                }
+                s => {
+                    let c = s as usize - 1;
+                    if is_rv {
+                        card_rv[c][p] += elems;
+                    } else {
+                        card_ft[c][p] += elems;
+                    }
+                }
+            }
+        }
+        (root_ft, root_rv, card_ft, card_rv)
     }
 
     /// Reach slots per player and cfv slots of the plan `regroup` builds

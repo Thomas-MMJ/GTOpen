@@ -1167,7 +1167,8 @@ async function startSolve() {
     if (!await buildTree()) return;
   }
   try {
-    await api.solve({
+    const pagedVal = $('run-paged-arenas').value;
+    const solvePayload = {
       max_iterations: +$('run-iters').value,
       target_exploit_pct: +$('run-target').value,
       // read by a three-player solve only (the Advanced opener)
@@ -1175,7 +1176,10 @@ async function startSolve() {
       algorithm: $('run-algo').value,
       river_mode: $('run-river-mode').value,
       compact_reach: $('run-compact-reach').checked,
-    });
+    };
+    if (pagedVal === 'true') solvePayload.paged_arenas = true;
+    else if (pagedVal === 'false') solvePayload.paged_arenas = false;
+    await api.solve(solvePayload);
     clearError();
     solveErrorShown = '';
     // a fresh run: completion (toast + Browse refresh below) keys on this

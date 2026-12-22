@@ -8,7 +8,7 @@
 //!      SOLVER_GPU_STORAGE=f32|i16 and SOLVER_GPU_GROUP=<cards per group>
 //!      (override the GPU memory plan), SOLVER_GPU_MEM_GB (device budget),
 //!      SOLVER_RIVER_MODE=exact|i8_u16|compact, SOLVER_COMPACT_REACH=0|1,
-//!      SOLVER_PROFILE=1 (per-kernel times, without CUDA graphs).
+//!      SOLVER_PAGED_ARENAS=0|1, SOLVER_PROFILE=1 (per-kernel times, without CUDA graphs).
 
 use std::{sync::Arc, time::Instant};
 
@@ -70,6 +70,7 @@ fn main() {
                 .ok()
                 .and_then(|s| solver::multiway::gpu::parse_river_mode(&s).ok()),
             compact_reach: solver::multiway::gpu::compact_reach_from_env_opt(),
+            paged_arenas: solver::multiway::gpu::paged_arenas_from_env(),
             ..Default::default()
         };
         let ti = Instant::now();

@@ -1188,6 +1188,11 @@ struct SolveRequest {
     #[serde(default)]
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     compact_reach: Option<bool>,
+    /// Stream compressed GPU turn/river arenas through a 2-slot VRAM ring
+    /// buffer backed by pinned host RAM (`None` = auto fallback).
+    #[serde(default)]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    paged_arenas: Option<bool>,
 }
 
 fn validate_river_mode(mode: Option<&str>) -> Result<(), String> {
@@ -1724,6 +1729,7 @@ fn gpu_solve_loop(
         None => None,
     };
     let req_compact_reach = req.compact_reach;
+    let req_paged_arenas = req.paged_arenas;
     let (mut gpu, pot, base) = {
         let mut s = lock_unpoisoned(&solver);
         // fits restart their node's average before the arenas are uploaded
@@ -1731,8 +1737,13 @@ fn gpu_solve_loop(
         let budget = gpu_budget().0 * 1_000_000;
         // the normal layout whenever it fits; a tree too big for it is swept
         // a part at a time rather than sent to the CPU (GpuSolver::new_auto_with_tuning)
-        let mut gpu =
-            GpuSolver::new_auto_with_tuning(&s, budget, req_river_mode, req_compact_reach)?;
+        let mut gpu = GpuSolver::new_auto_with_tuning(
+            &s,
+            budget,
+            req_river_mode,
+            req_compact_reach,
+            req_paged_arenas,
+        )?;
         let pot = s.spot.tree.config.starting_pot;
         let mut base = base;
         if s.iteration > solver::warm::WARM_CLOCK && s.locks_moved() {
@@ -1750,6 +1761,7 @@ fn gpu_solve_loop(
                         budget,
                         req_river_mode,
                         req_compact_reach,
+                        req_paged_arenas,
                     )?;
                 }
             }

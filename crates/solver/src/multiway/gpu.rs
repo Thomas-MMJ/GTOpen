@@ -35,6 +35,7 @@ use super::{
 };
 use crate::{
     cfr::{Algorithm, Discounts},
+    gpu::paging::{align_up, GpuEvent, PinnedBytes, RING_SLOTS},
     store::{Storage, Store},
     tree::SENTINEL,
 };
@@ -421,6 +422,135 @@ pub fn compact_reach_from_env() -> bool {
     compact_reach_from_env_opt().unwrap_or(false)
 }
 
+pub fn paged_arenas_from_env() -> Option<bool> {
+    std::env::var("SOLVER_PAGED_ARENAS").ok().and_then(|v| {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if t == "0" || t.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// Per-segment (`0` = root, `1..=52` = card `c + 1`) swept action-node element
+/// counts split by flop/turn vs river for sizing 2-slot ring buffers.
+fn segment_elements(
+    spot: &MwSpot,
+    layout: &Layout,
+    river_mode: RiverMode,
+) -> ([u64; NP], [u64; NP], [[u64; NP]; 52], [[u64; NP]; 52]) {
+    let mut root_ft = [0u64; NP];
+    let mut root_rv = [0u64; NP];
+    let mut card_ft = [[0u64; NP]; 52];
+    let mut card_rv = [[0u64; NP]; 52];
+    let rc = river_mode.is_compact();
+    for &n_u32 in &layout.order {
+        let n = n_u32 as usize;
+        let node = &spot.tree.nodes[n];
+        if node.kind != KIND_ACTION {
+            continue;
+        }
+        let p = node.player as usize;
+        let elems = node.num_children as u64 * spot.hands[p].len() as u64;
+        let is_rv = rc && node.street >= 2;
+        match layout.seg[n] {
+            0 => {
+                if is_rv {
+                    root_rv[p] += elems;
+                } else {
+                    root_ft[p] += elems;
+                }
+            }
+            s => {
+                let c = s as usize - 1;
+                if is_rv {
+                    card_rv[c][p] += elems;
+                } else {
+                    card_ft[c][p] += elems;
+                }
+            }
+        }
+    }
+    (root_ft, root_rv, card_ft, card_rv)
+}
+
+fn compressed_slice_bytes(
+    ft: &[u64; NP],
+    rv: &[u64; NP],
+    algo: Algorithm,
+    river_mode: RiverMode,
+) -> u64 {
+    let pcfr = algo == Algorithm::PcfrPlus;
+    let ft_e: u64 = ft.iter().sum();
+    let rv_e: u64 = rv.iter().sum();
+    let ft_b = ft_e * if pcfr { 6 } else { 4 };
+    let rv_b = if river_mode.is_compact() {
+        let s_b = if river_mode.uses_u16_strat() {
+            rv_e * 2
+        } else {
+            rv_e
+        };
+        rv_e * if pcfr { 2 } else { 1 } + s_b
+    } else {
+        rv_e * if pcfr { 6 } else { 4 }
+    };
+    ft_b + rv_b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paged_plan_bytes(
+    spot: &MwSpot,
+    layout: &Layout,
+    groups: &[Vec<u8>],
+    algo: Algorithm,
+    river_slots: usize,
+    river_mode: RiverMode,
+    compact_reach: bool,
+) -> (GpuBytes, u64) {
+    let mut b = plan_bytes(
+        spot,
+        layout,
+        groups,
+        Storage::Compressed,
+        algo,
+        river_slots,
+        river_mode,
+        compact_reach,
+    );
+    let (root_ft, root_rv, card_ft, card_rv) = segment_elements(spot, layout, river_mode);
+    let root_b = compressed_slice_bytes(&root_ft, &root_rv, algo, river_mode);
+    let mut max_ft = [0u64; NP];
+    let mut max_rv = [0u64; NP];
+    let mut host_total_ft = [0u64; NP];
+    let mut host_total_rv = [0u64; NP];
+    for g in groups {
+        let mut g_ft = [0u64; NP];
+        let mut g_rv = [0u64; NP];
+        for &c in g {
+            for p in 0..NP {
+                g_ft[p] += card_ft[c as usize][p];
+                g_rv[p] += card_rv[c as usize][p];
+            }
+        }
+        for p in 0..NP {
+            max_ft[p] = max_ft[p].max(g_ft[p]);
+            max_rv[p] = max_rv[p].max(g_rv[p]);
+            host_total_ft[p] += g_ft[p];
+            host_total_rv[p] += g_rv[p];
+        }
+    }
+    let slot_b = compressed_slice_bytes(&max_ft, &max_rv, algo, river_mode);
+    let nn = spot.tree.nodes.len() as u64;
+    let pcfr = algo == Algorithm::PcfrPlus;
+    let scales_b = nn * 4 * NP as u64 * if pcfr { 3 } else { 2 };
+    b.arenas = root_b + (RING_SLOTS as u64) * slot_b + scales_b;
+    let host_pinned = compressed_slice_bytes(&host_total_ft, &host_total_rv, algo, river_mode);
+    (b, host_pinned)
+}
+
 fn arena_bytes(
     spot: &MwSpot,
     layout: &Layout,
@@ -548,8 +678,10 @@ fn plan_bytes(
 }
 
 /// How a spot runs within `budget` device bytes: storage, first-layer card
-/// groups and memory. Prefers f32 arenas unless compact river precision is
-/// requested, then as few groups as fit.
+/// groups, memory, and whether arenas are paged via a 2-slot pinned-RAM ring
+/// buffer. Prefers resident arenas (f32 unless compact river precision is
+/// requested), then falls back to pinned-RAM ring-buffer paging when arenas
+/// alone exceed VRAM (or when explicitly requested).
 #[allow(clippy::too_many_arguments)]
 fn choose(
     spot: &MwSpot,
@@ -560,12 +692,13 @@ fn choose(
     river_slots: usize,
     river_mode: RiverMode,
     compact_reach: bool,
-) -> Result<(Storage, Vec<Vec<u8>>, GpuBytes), String> {
+) -> Result<(Storage, Vec<Vec<u8>>, GpuBytes, bool), String> {
     let nh: [usize; NP] = std::array::from_fn(|k| spot.hands[k].len());
     let nh_max = *nh.iter().max().unwrap() as u64;
     let reach_elem = if compact_reach { 2usize } else { 4usize };
     let all = layout.cards_present();
     let max_na = max_actions(spot);
+    let want_paged = opts.paged_arenas.or_else(paged_arenas_from_env);
     let storages: Vec<Storage> = match opts.storage {
         Some(Storage::Compressed) if max_na > MAX_ACTIONS_Q => {
             return Err(format!(
@@ -578,85 +711,139 @@ fn choose(
         None => vec![Storage::F32, Storage::Compressed],
     };
     let mut smallest: Option<GpuBytes> = None;
-    for &storage in &storages {
-        let rm = if storage == Storage::Compressed {
-            river_mode
-        } else {
-            RiverMode::Exact
-        };
-        let groups: Vec<Vec<u8>> = match opts.max_cards_per_group {
-            Some(k) => all.chunks(k.max(1)).map(|c| c.to_vec()).collect(),
-            None => {
-                let single: Vec<Vec<u8>> = if all.is_empty() {
-                    vec![]
-                } else {
-                    vec![all.clone()]
-                };
-                let b = plan_bytes(
-                    spot,
-                    layout,
-                    &single,
-                    storage,
-                    algo,
-                    river_slots,
-                    rm,
-                    compact_reach,
-                );
-                if b.total() <= budget {
-                    single
-                } else {
-                    let resident = b.arenas
-                        + b.tables
-                        + layout
-                            .root_slots
-                            .iter()
-                            .zip(&nh)
-                            .map(|(&s, &h)| (s * h * reach_elem) as u64)
-                            .sum::<u64>()
-                        + layout.num_roots as u64 * nh_max * 4;
-                    match budget
-                        .checked_sub(resident)
-                        .and_then(|scratch| group_cards(layout, &nh, scratch, reach_elem))
-                    {
-                        Some(g) => g,
-                        None => {
-                            let singles: Vec<Vec<u8>> = all.iter().map(|&c| vec![c]).collect();
-                            let b = plan_bytes(
-                                spot,
-                                layout,
-                                &singles,
-                                storage,
-                                algo,
-                                river_slots,
-                                rm,
-                                compact_reach,
-                            );
-                            if smallest.map_or(true, |x| b.total() < x.total()) {
-                                smallest = Some(b);
+    if want_paged != Some(true) {
+        for &storage in &storages {
+            let rm = if storage == Storage::Compressed {
+                river_mode
+            } else {
+                RiverMode::Exact
+            };
+            let groups: Vec<Vec<u8>> = match opts.max_cards_per_group {
+                Some(k) => all.chunks(k.max(1)).map(|c| c.to_vec()).collect(),
+                None => {
+                    let single: Vec<Vec<u8>> = if all.is_empty() {
+                        vec![]
+                    } else {
+                        vec![all.clone()]
+                    };
+                    let b = plan_bytes(
+                        spot,
+                        layout,
+                        &single,
+                        storage,
+                        algo,
+                        river_slots,
+                        rm,
+                        compact_reach,
+                    );
+                    if b.total() <= budget {
+                        single
+                    } else {
+                        let resident = b.arenas
+                            + b.tables
+                            + layout
+                                .root_slots
+                                .iter()
+                                .zip(&nh)
+                                .map(|(&s, &h)| (s * h * reach_elem) as u64)
+                                .sum::<u64>()
+                            + layout.num_roots as u64 * nh_max * 4;
+                        match budget
+                            .checked_sub(resident)
+                            .and_then(|scratch| group_cards(layout, &nh, scratch, reach_elem))
+                        {
+                            Some(g) => g,
+                            None => {
+                                let singles: Vec<Vec<u8>> = all.iter().map(|&c| vec![c]).collect();
+                                let b = plan_bytes(
+                                    spot,
+                                    layout,
+                                    &singles,
+                                    storage,
+                                    algo,
+                                    river_slots,
+                                    rm,
+                                    compact_reach,
+                                );
+                                if smallest.map_or(true, |x| b.total() < x.total()) {
+                                    smallest = Some(b);
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
                 }
+            };
+            let b = plan_bytes(
+                spot,
+                layout,
+                &groups,
+                storage,
+                algo,
+                river_slots,
+                rm,
+                compact_reach,
+            );
+            if b.total() <= budget {
+                return Ok((storage, groups, b, false));
             }
-        };
-        let b = plan_bytes(
-            spot,
-            layout,
-            &groups,
-            storage,
-            algo,
-            river_slots,
-            rm,
-            compact_reach,
-        );
-        if b.total() <= budget {
-            return Ok((storage, groups, b));
-        }
-        if smallest.map_or(true, |x| b.total() < x.total()) {
-            smallest = Some(b);
+            if smallest.map_or(true, |x| b.total() < x.total()) {
+                smallest = Some(b);
+            }
         }
     }
+
+    // Pinned-RAM double-buffered ring-buffer paging: only 2 group slots of
+    // compressed arenas live in VRAM at a time, while all G groups live
+    // contiguously in page-locked host RAM.
+    if want_paged != Some(false) && all.len() >= 2 && max_na <= MAX_ACTIONS_Q {
+        let candidates: Vec<usize> = match opts.max_cards_per_group {
+            Some(k) => vec![k.max(1).min(all.len() / 2).max(1)],
+            None => vec![12, 8, 6, 4, 3, 2, 1],
+        };
+        let mut best_paged: Option<(Vec<Vec<u8>>, GpuBytes, u64)> = None;
+        for k in candidates {
+            let groups: Vec<Vec<u8>> = all.chunks(k).map(|c| c.to_vec()).collect();
+            if groups.len() < 2 {
+                continue;
+            }
+            let (b, host_pinned) = paged_plan_bytes(
+                spot,
+                layout,
+                &groups,
+                algo,
+                river_slots,
+                river_mode,
+                compact_reach,
+            );
+            if b.total() <= budget {
+                best_paged = Some((groups, b, host_pinned));
+                break;
+            }
+            if smallest.map_or(true, |x| b.total() < x.total()) {
+                smallest = Some(b);
+            }
+        }
+        if let Some((groups, b, host_pinned)) = best_paged {
+            if let Some(avail_mb) = crate::sysmem::avail_mem_mb() {
+                let need_mb = host_pinned as f64 / 1e6;
+                if need_mb > avail_mb * 0.9 {
+                    return Err(format!(
+                        "paged GPU arenas need {:.2} GB of pinned host RAM, over 90% of {:.2} GB available RAM",
+                        host_pinned as f64 / 1e9,
+                        avail_mb / 1e3
+                    ));
+                }
+            }
+            return Ok((Storage::Compressed, groups, b, true));
+        }
+    } else if want_paged == Some(true) {
+        return Err(
+            "paged GPU arenas require a flop/turn spot with >= 2 first-layer cards and <= 16 actions/node"
+                .into(),
+        );
+    }
+
     let b = smallest.unwrap_or_default();
     Err(format!(
         "spot needs at least {:.2} GB of GPU memory ({:.2} GB arenas, {:.2} GB reach, {:.2} GB values, {:.2} GB tables); {:.2} GB available",
@@ -773,6 +960,9 @@ struct Plan {
     node_na: Vec<i32>,
     node_street: Vec<u8>,
     node_off: Vec<u64>,
+    node_sweep: Vec<u16>,
+    sweep_ft_len: Vec<[usize; NP]>,
+    sweep_rv_len: Vec<[usize; NP]>,
     node_cs: Vec<u32>,
     node_cdiv: Vec<f32>,
     node_class: Vec<i32>,
@@ -800,6 +990,7 @@ impl Plan {
         groups: &[Vec<u8>],
         storage: Storage,
         river_mode: RiverMode,
+        paged: bool,
     ) -> Result<Plan, String> {
         let tree = &spot.tree;
         let nn = tree.nodes.len();
@@ -974,6 +1165,9 @@ impl Plan {
         let mut node_na = vec![0i32; nn];
         let mut node_street = vec![0u8; nn];
         let mut node_off = vec![0u64; nn];
+        let mut node_sweep = vec![0u16; nn];
+        let mut sweep_ft_len = vec![[0usize; NP]; num_sweeps];
+        let mut sweep_rv_len = vec![[0usize; NP]; num_sweeps];
         let mut node_cs = vec![0u32; nn];
         let mut node_cdiv = vec![0f32; nn];
         for (n, node) in tree.nodes.iter().enumerate() {
@@ -983,15 +1177,31 @@ impl Plan {
                 KIND_ACTION => {
                     node_player[n] = node.player as i32;
                     node_na[n] = node.num_children as i32;
-                    node_off[n] = if split_rv {
-                        if node.street >= 2 {
-                            layout.rv_offset[n]
-                        } else {
-                            layout.ft_offset[n]
+                    if paged {
+                        if layout.swept(n) {
+                            let p = node.player as usize;
+                            let sw = sweep_of(n);
+                            node_sweep[n] = sw as u16;
+                            let len = node.num_children as usize * spot.hands[p].len();
+                            if split_rv && node.street >= 2 {
+                                node_off[n] = sweep_rv_len[sw][p] as u64;
+                                sweep_rv_len[sw][p] += len;
+                            } else {
+                                node_off[n] = sweep_ft_len[sw][p] as u64;
+                                sweep_ft_len[sw][p] += len;
+                            }
                         }
                     } else {
-                        layout.data_offset[n]
-                    };
+                        node_off[n] = if split_rv {
+                            if node.street >= 2 {
+                                layout.rv_offset[n]
+                            } else {
+                                layout.ft_offset[n]
+                            }
+                        } else {
+                            layout.data_offset[n]
+                        };
+                    }
                 }
                 KIND_CHANCE => node_cdiv[n] = 1.0 / (44 - node.street as i32) as f32,
                 _ => {}
@@ -1047,6 +1257,9 @@ impl Plan {
             node_na,
             node_street,
             node_off,
+            node_sweep,
+            sweep_ft_len,
+            sweep_rv_len,
             node_cs,
             node_cdiv,
             node_class: term.node_class,
@@ -1100,18 +1313,14 @@ pub fn estimate_device_bytes(spot: &MwSpot, algo: Algorithm) -> (u64, u64) {
     } else {
         Storage::Compressed
     };
-    let min = plan_bytes(
-        spot,
-        &layout,
-        &singles,
-        storage,
-        algo,
-        rivers,
-        river_mode_from_env(),
-        compact_reach_from_env(),
-    )
-    .total()
+    let rm = river_mode_from_env();
+    let cr = compact_reach_from_env();
+    let mut min = plan_bytes(spot, &layout, &singles, storage, algo, rivers, rm, cr).total()
         + HEADROOM;
+    if paged_arenas_from_env() != Some(false) && all.len() >= 2 && max_na <= MAX_ACTIONS_Q {
+        let (pb, _) = paged_plan_bytes(spot, &layout, &singles, algo, rivers, rm, cr);
+        min = min.min(pb.total() + HEADROOM);
+    }
     (full, min.min(full))
 }
 
@@ -1152,6 +1361,11 @@ pub struct MwGpuOptions {
     /// Store `reach` buffers as sqrt-companded `u16` (`reach = (q / 65535)^2`),
     /// halving reach VRAM. `None` uses `SOLVER_COMPACT_REACH` (default `false`).
     pub compact_reach: Option<bool>,
+    /// Stream compressed turn/river group arenas through a 2-slot VRAM ring
+    /// buffer backed by pinned host RAM so multi-GB trees fit on small GPUs.
+    /// `None` uses `SOLVER_PAGED_ARENAS` (default: auto-fallback when resident
+    /// arenas exceed the VRAM budget).
+    pub paged_arenas: Option<bool>,
 }
 
 enum DevRiverStrat {
@@ -1182,6 +1396,207 @@ impl DevReach {
     }
 }
 
+struct MwArenaSlice {
+    reg: [CudaSlice<i16>; NP],
+    str: [CudaSlice<u16>; NP],
+    prd: Option<[CudaSlice<i16>; NP]>,
+    reg_rv: [CudaSlice<i8>; NP],
+    str_rv: [DevRiverStrat; NP],
+    prd_rv: Option<[CudaSlice<i8>; NP]>,
+}
+
+struct MwPagedHostBufs {
+    reg_ft: [PinnedBytes; NP],
+    str_ft: [PinnedBytes; NP],
+    prd_ft: Option<[PinnedBytes; NP]>,
+    reg_rv: [PinnedBytes; NP],
+    str_rv: [PinnedBytes; NP],
+    prd_rv: Option<[PinnedBytes; NP]>,
+    /// Byte offset of group `g` (`0..G`) inside each `*_ft` pinned buffer (`i16`/`u16`, 2 bytes/elem).
+    ft_off: [Vec<usize>; NP],
+    /// Element count of group `g` (`0..G`) in flop/turn buffers.
+    ft_elems: [Vec<usize>; NP],
+    /// Byte offset of group `g` (`0..G`) inside `reg_rv`/`prd_rv` (`i8`, 1 byte/elem).
+    rv_i8_off: [Vec<usize>; NP],
+    /// Byte offset of group `g` (`0..G`) inside `str_rv` (`u8` 1B/elem or `u16` 2B/elem).
+    rv_str_off: [Vec<usize>; NP],
+    /// Element count of group `g` (`0..G`) in river buffers.
+    rv_elems: [Vec<usize>; NP],
+}
+
+impl MwPagedHostBufs {
+    fn total_bytes(&self) -> u64 {
+        let mut b = 0u64;
+        for p in 0..NP {
+            b += self.reg_ft[p].byte_len() as u64
+                + self.str_ft[p].byte_len() as u64
+                + self.reg_rv[p].byte_len() as u64
+                + self.str_rv[p].byte_len() as u64;
+        }
+        if let Some(pr) = &self.prd_ft {
+            for p in 0..NP {
+                b += pr[p].byte_len() as u64;
+            }
+        }
+        if let Some(pr) = &self.prd_rv {
+            for p in 0..NP {
+                b += pr[p].byte_len() as u64;
+            }
+        }
+        b
+    }
+}
+
+struct MwPagedArenas {
+    root: MwArenaSlice,
+    ring: [MwArenaSlice; RING_SLOTS],
+    rsc: [CudaSlice<f32>; NP],
+    ssc: [CudaSlice<f32>; NP],
+    psc: Option<[CudaSlice<f32>; NP]>,
+    river_mode: RiverMode,
+    host: MwPagedHostBufs,
+    dma_stream: Arc<CudaStream>,
+    ready_for_compute: [GpuEvent; RING_SLOTS],
+    done_compute: [GpuEvent; RING_SLOTS],
+    node_off: Vec<u64>,
+    node_sweep: Vec<u16>,
+}
+
+impl MwPagedArenas {
+    fn rv_str_elem_bytes(&self) -> usize {
+        if self.river_mode.uses_u16_strat() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Async H2D prefetch for training traversal `p`: uploads all 3 players'
+    /// regrets (+ PCFR+ predictions) for `down`, plus traverser `p`'s strategy
+    /// sums for `up`.
+    fn upload_group_train(&self, g: usize, slot: usize, p: usize) -> Result<(), String> {
+        let dst = &self.ring[slot];
+        let st = &self.dma_stream;
+        let rc = self.river_mode.is_compact();
+        for q in 0..NP {
+            let ft_b = self.host.ft_elems[q][g] * 2;
+            self.host.reg_ft[q].copy_htod_async(
+                ptr(&dst.reg[q], st),
+                self.host.ft_off[q][g],
+                ft_b,
+                st,
+            )?;
+            if rc {
+                let rv_b = self.host.rv_elems[q][g];
+                self.host.reg_rv[q].copy_htod_async(
+                    ptr(&dst.reg_rv[q], st),
+                    self.host.rv_i8_off[q][g],
+                    rv_b,
+                    st,
+                )?;
+            }
+            if let (Some(hp), Some(dp)) = (&self.host.prd_ft, &dst.prd) {
+                hp[q].copy_htod_async(ptr(&dp[q], st), self.host.ft_off[q][g], ft_b, st)?;
+            }
+            if rc {
+                if let (Some(hp), Some(dp)) = (&self.host.prd_rv, &dst.prd_rv) {
+                    let rv_b = self.host.rv_elems[q][g];
+                    hp[q].copy_htod_async(ptr(&dp[q], st), self.host.rv_i8_off[q][g], rv_b, st)?;
+                }
+            }
+        }
+        let ft_b = self.host.ft_elems[p][g] * 2;
+        self.host.str_ft[p].copy_htod_async(
+            ptr(&dst.str[p], st),
+            self.host.ft_off[p][g],
+            ft_b,
+            st,
+        )?;
+        if rc {
+            let rv_sb = self.host.rv_elems[p][g] * self.rv_str_elem_bytes();
+            self.host.str_rv[p].copy_htod_async(
+                dst.str_rv[p].ptr(st),
+                self.host.rv_str_off[p][g],
+                rv_sb,
+                st,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Async D2H writeback after training traversal `p`: only traverser `p`'s
+    /// regrets, strategy sums (and PCFR+ predictions) were mutated.
+    fn writeback_group_train(&self, g: usize, slot: usize, p: usize) -> Result<(), String> {
+        let src = &self.ring[slot];
+        let st = &self.dma_stream;
+        let rc = self.river_mode.is_compact();
+        let ft_b = self.host.ft_elems[p][g] * 2;
+        self.host.reg_ft[p].copy_dtoh_async(
+            ptr(&src.reg[p], st),
+            self.host.ft_off[p][g],
+            ft_b,
+            st,
+        )?;
+        self.host.str_ft[p].copy_dtoh_async(
+            ptr(&src.str[p], st),
+            self.host.ft_off[p][g],
+            ft_b,
+            st,
+        )?;
+        if let (Some(hp), Some(sp)) = (&self.host.prd_ft, &src.prd) {
+            hp[p].copy_dtoh_async(ptr(&sp[p], st), self.host.ft_off[p][g], ft_b, st)?;
+        }
+        if rc {
+            let rv_b = self.host.rv_elems[p][g];
+            self.host.reg_rv[p].copy_dtoh_async(
+                ptr(&src.reg_rv[p], st),
+                self.host.rv_i8_off[p][g],
+                rv_b,
+                st,
+            )?;
+            let rv_sb = rv_b * self.rv_str_elem_bytes();
+            self.host.str_rv[p].copy_dtoh_async(
+                src.str_rv[p].ptr(st),
+                self.host.rv_str_off[p][g],
+                rv_sb,
+                st,
+            )?;
+            if let (Some(hp), Some(sp)) = (&self.host.prd_rv, &src.prd_rv) {
+                hp[p].copy_dtoh_async(ptr(&sp[p], st), self.host.rv_i8_off[p][g], rv_b, st)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Async H2D prefetch for evaluation (`exploitability`): only strategy sums
+    /// are read by `down(mode=1)` and `up(mode=2)` (zero writeback).
+    fn upload_group_eval(&self, g: usize, slot: usize) -> Result<(), String> {
+        let dst = &self.ring[slot];
+        let st = &self.dma_stream;
+        let rc = self.river_mode.is_compact();
+        let sb = self.rv_str_elem_bytes();
+        for q in 0..NP {
+            let ft_b = self.host.ft_elems[q][g] * 2;
+            self.host.str_ft[q].copy_htod_async(
+                ptr(&dst.str[q], st),
+                self.host.ft_off[q][g],
+                ft_b,
+                st,
+            )?;
+            if rc {
+                let rv_sb = self.host.rv_elems[q][g] * sb;
+                self.host.str_rv[q].copy_htod_async(
+                    dst.str_rv[q].ptr(st),
+                    self.host.rv_str_off[q][g],
+                    rv_sb,
+                    st,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum DevArenas {
     F32 {
         reg: [CudaSlice<f32>; NP],
@@ -1199,6 +1614,7 @@ enum DevArenas {
         ssc: [CudaSlice<f32>; NP],
         psc: Option<[CudaSlice<f32>; NP]>,
     },
+    PagedQ(Box<MwPagedArenas>),
 }
 
 struct Bufs {
@@ -1368,7 +1784,7 @@ impl MwGpuSolver {
         };
         let req_river_mode = opts.river_mode.unwrap_or_else(river_mode_from_env);
         let compact_reach = opts.compact_reach.unwrap_or_else(compact_reach_from_env);
-        let (storage, groups, bytes) = choose(
+        let (storage, groups, bytes, paged) = choose(
             &spot,
             &layout,
             algo,
@@ -1383,7 +1799,7 @@ impl MwGpuSolver {
         } else {
             RiverMode::Exact
         };
-        let plan = Plan::build(&spot, &layout, term, &groups, storage, river_mode)?;
+        let plan = Plan::build(&spot, &layout, term, &groups, storage, river_mode, paged)?;
         let runs = layout.runs(&spot);
         let swept: Vec<bool> = (0..spot.tree.nodes.len()).map(|n| layout.swept(n)).collect();
         let ft_offset = layout.ft_offset.clone();
@@ -1490,16 +1906,32 @@ impl MwGpuSolver {
                 .collect()
         });
 
-        let arenas = upload_arenas(
-            &stream,
-            &spot,
-            &layout,
-            &runs,
-            storage,
-            river_mode,
-            algo,
-            init,
-        )?;
+        let arenas = if paged {
+            upload_paged_arenas(
+                &ctx,
+                &stream,
+                &spot,
+                &layout,
+                river_mode,
+                algo,
+                init,
+                &plan.node_off,
+                &plan.node_sweep,
+                &plan.sweep_ft_len,
+                &plan.sweep_rv_len,
+            )?
+        } else {
+            upload_arenas(
+                &stream,
+                &spot,
+                &layout,
+                &runs,
+                storage,
+                river_mode,
+                algo,
+                init,
+            )?
+        };
         let alloc_reach = |len: usize| -> Result<DevReach, String> {
             if compact_reach {
                 Ok(DevReach::U16(
@@ -1671,6 +2103,17 @@ impl MwGpuSolver {
         self.sweeps.len() - 1
     }
 
+    pub fn is_paged(&self) -> bool {
+        matches!(self.bufs.arenas, DevArenas::PagedQ(_))
+    }
+
+    pub fn pinned_host_bytes(&self) -> u64 {
+        match &self.bufs.arenas {
+            DevArenas::PagedQ(pg) => pg.host.total_bytes(),
+            _ => 0,
+        }
+    }
+
     pub fn describe(&self) -> String {
         let s = match (self.storage, self.river_mode) {
             (Storage::F32, _) => "f32",
@@ -1679,12 +2122,20 @@ impl MwGpuSolver {
             (Storage::Compressed, RiverMode::CompactSqrt) => "16-bit (i8/u8 sqrt river)",
         };
         let reach = if self.compact_reach { ", u16 reach" } else { "" };
+        let pg = if self.is_paged() {
+            format!(
+                ", paged ({:.2} GB pinned RAM)",
+                self.pinned_host_bytes() as f64 / 1e9
+            )
+        } else {
+            String::new()
+        };
         let groups = match self.num_groups() {
             0 | 1 => String::new(),
             g => format!(", {g} card groups"),
         };
         format!(
-            "CUDA, {s} arenas{reach}, {:.2} GB on the GPU{groups}",
+            "CUDA, {s} arenas{reach}{pg}, {:.2} GB on the GPU{groups}",
             self.device_bytes() as f64 / 1e9
         )
     }
@@ -1801,6 +2252,10 @@ impl MwGpuSolver {
     /// Down sweep of one sweep. mode 0 uses current strategies, 1 average
     /// strategies. only >= 0 recomputes just that player's reach.
     fn down(&self, s: usize, mode: i32, only: i32) -> Result<(), String> {
+        self.down_with_slot(s, mode, only, 0)
+    }
+
+    fn down_with_slot(&self, s: usize, mode: i32, only: i32, slot: usize) -> Result<(), String> {
         let b = &self.bufs;
         let [nh0, nh1, nh2] = self.nh;
         let ru16 = self.compact_reach as i32;
@@ -1930,6 +2385,68 @@ impl MwGpuSolver {
                             )
                         })?;
                     }
+                    DevArenas::PagedQ(pg) => {
+                        let sl = if s == 0 { &pg.root } else { &pg.ring[slot] };
+                        let pr = |k: usize| sl.prd.as_ref().map(|x| self.p(&x[k])).unwrap_or(null);
+                        let prr =
+                            |k: usize| sl.prd_rv.as_ref().map(|x| self.p(&x[k])).unwrap_or(null);
+                        let ps = |k: usize| pg.psc.as_ref().map(|x| self.p(&x[k])).unwrap_or(null);
+                        self.timed("down_action_q", || {
+                            launch!(
+                                self.stream,
+                                &self.f_down_action_q,
+                                Self::cfg(sp.count, 0),
+                                [
+                                    self.p(&b.action),
+                                    sp.start,
+                                    sp.count,
+                                    mode,
+                                    only,
+                                    self.p(&b.node_player),
+                                    self.p(&b.node_na),
+                                    self.p(&b.node_off),
+                                    self.p(&b.node_cs),
+                                    self.p(&b.node_street),
+                                    rm,
+                                    self.p(&b.children),
+                                    self.p(&b.reach_slot[0]),
+                                    self.p(&b.reach_slot[1]),
+                                    self.p(&b.reach_slot[2]),
+                                    self.p(&sl.reg[0]),
+                                    self.p(&sl.reg[1]),
+                                    self.p(&sl.reg[2]),
+                                    pr(0),
+                                    pr(1),
+                                    pr(2),
+                                    self.p(&sl.str[0]),
+                                    self.p(&sl.str[1]),
+                                    self.p(&sl.str[2]),
+                                    self.p(&sl.reg_rv[0]),
+                                    self.p(&sl.reg_rv[1]),
+                                    self.p(&sl.reg_rv[2]),
+                                    prr(0),
+                                    prr(1),
+                                    prr(2),
+                                    sl.str_rv[0].ptr(&self.stream),
+                                    sl.str_rv[1].ptr(&self.stream),
+                                    sl.str_rv[2].ptr(&self.stream),
+                                    self.p(&pg.rsc[0]),
+                                    self.p(&pg.rsc[1]),
+                                    self.p(&pg.rsc[2]),
+                                    ps(0),
+                                    ps(1),
+                                    ps(2),
+                                    reach[0],
+                                    reach[1],
+                                    reach[2],
+                                    ru16,
+                                    nh0,
+                                    nh1,
+                                    nh2,
+                                ]
+                            )
+                        })?;
+                    }
                 }
             }
             self.down_edges(ls.edge, only)?;
@@ -1940,6 +2457,10 @@ impl MwGpuSolver {
     /// Up sweep of one sweep for traverser p. mode 0: CFR update, 1: best
     /// response, 2: average strategy. The root's values end in cfv slot 0.
     fn up(&self, s: usize, p: usize, mode: i32) -> Result<(), String> {
+        self.up_with_slot(s, p, mode, 0)
+    }
+
+    fn up_with_slot(&self, s: usize, p: usize, mode: i32, slot: usize) -> Result<(), String> {
         let b = &self.bufs;
         let (q, r) = others(p);
         let (pi, qi, ri) = (p as i32, q as i32, r as i32);
@@ -2239,20 +2760,68 @@ impl MwGpuSolver {
                             )
                         })?;
                     }
+                    DevArenas::PagedQ(pg) => {
+                        let sl = if s == 0 { &pg.root } else { &pg.ring[slot] };
+                        let prd = sl.prd.as_ref().map(|x| self.p(&x[p])).unwrap_or(null);
+                        let prd_rv = sl.prd_rv.as_ref().map(|x| self.p(&x[p])).unwrap_or(null);
+                        let psc = pg.psc.as_ref().map(|x| self.p(&x[p])).unwrap_or(null);
+                        self.timed("up_action_q", || {
+                            launch!(
+                                self.stream,
+                                &self.f_up_action_q,
+                                Self::cfg(sp.count, 0),
+                                [
+                                    self.p(&b.action),
+                                    sp.start,
+                                    sp.count,
+                                    pi,
+                                    mode,
+                                    self.p(&b.node_player),
+                                    self.p(&b.node_na),
+                                    self.p(&b.node_off),
+                                    self.p(&b.node_cs),
+                                    self.p(&b.node_street),
+                                    rm,
+                                    self.p(&b.children),
+                                    self.p(&sl.reg[p]),
+                                    prd,
+                                    self.p(&sl.str[p]),
+                                    self.p(&pg.rsc[p]),
+                                    psc,
+                                    self.p(&pg.ssc[p]),
+                                    self.p(&sl.reg_rv[p]),
+                                    prd_rv,
+                                    sl.str_rv[p].ptr(&self.stream),
+                                    self.p(&b.reach_slot[p]),
+                                    b.reach[p].ptr(&self.stream),
+                                    self.p(&b.disc),
+                                    self.p(&b.cfv_slot),
+                                    self.p(&b.cfv),
+                                    nh_p,
+                                    nh_max,
+                                    ru16,
+                                ]
+                            )
+                        })?;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    /// Group reaches persist between traversals only with a single group.
+    /// Group reaches persist between traversals only with a single resident group.
     fn groups_resident(&self) -> bool {
-        self.sweeps.len() <= 2
+        self.sweeps.len() <= 2 && !self.is_paged()
     }
 
-    /// Whole-tree down sweep for every player.
+    /// Whole-tree down sweep for every player (only root when paged; group
+    /// reaches are recomputed per group during `traversal` / `eval_values`).
     fn down_all(&self, mode: i32) -> Result<(), String> {
         self.copy_root()?;
+        if self.is_paged() {
+            return self.down_with_slot(0, mode, -1, 0);
+        }
         for s in 0..self.sweeps.len() {
             self.down(s, mode, -1)?;
         }
@@ -2263,6 +2832,30 @@ impl MwGpuSolver {
     /// last, then the CFR up sweep (groups first, then the root part).
     fn traversal(&self, p: usize) -> Result<(), String> {
         let refresh = ((p + 2) % NP) as i32;
+        if let DevArenas::PagedQ(pg) = &self.bufs.arenas {
+            self.down_with_slot(0, 0, refresh, 0)?;
+            let ng = self.sweeps.len().saturating_sub(1);
+            if ng > 0 {
+                pg.upload_group_train(0, 0, p)?;
+                pg.ready_for_compute[0].record(&pg.dma_stream)?;
+                for g in 0..ng {
+                    let slot = g & 1;
+                    let next = g + 1;
+                    if next < ng {
+                        let nslot = next & 1;
+                        pg.upload_group_train(next, nslot, p)?;
+                        pg.ready_for_compute[nslot].record(&pg.dma_stream)?;
+                    }
+                    pg.ready_for_compute[slot].wait(&self.stream)?;
+                    self.down_with_slot(g + 1, 0, -1, slot)?;
+                    self.up_with_slot(g + 1, p, 0, slot)?;
+                    pg.done_compute[slot].record(&self.stream)?;
+                    pg.done_compute[slot].wait(&pg.dma_stream)?;
+                    pg.writeback_group_train(g, slot, p)?;
+                }
+            }
+            return self.up_with_slot(0, p, 0, 0);
+        }
         self.down(0, 0, refresh)?;
         let group_only = if self.groups_resident() { refresh } else { -1 };
         for s in 1..self.sweeps.len() {
@@ -2285,7 +2878,7 @@ impl MwGpuSolver {
             self.down_all(0)?;
             self.reach_current = true;
         }
-        if self.graphs.is_none() && self.iteration > 1 && self.prof.is_none() {
+        if self.graphs.is_none() && self.iteration > 1 && self.prof.is_none() && !self.is_paged() {
             // The first iteration ran eagerly (module JIT, lazy loading);
             // capture the three traversals. Kernels read the discounts and
             // the iteration from device memory, so the graphs stay valid.
@@ -2319,9 +2912,13 @@ impl MwGpuSolver {
         Ok(())
     }
 
-    /// Waits for queued work.
+    /// Waits for queued work (both compute and DMA streams when paged).
     pub fn synchronize(&self) -> Result<(), String> {
-        self.stream.synchronize().map_err(e)
+        self.stream.synchronize().map_err(e)?;
+        if let DevArenas::PagedQ(pg) = &self.bufs.arenas {
+            pg.dma_stream.synchronize().map_err(e)?;
+        }
+        Ok(())
     }
 
     fn root_values(&self, p: usize) -> Result<Vec<f32>, String> {
@@ -2336,6 +2933,29 @@ impl MwGpuSolver {
     /// Root values for traverser p under the average strategies (mode 1: p
     /// best responds, 2: p plays its average).
     fn eval_values(&self, p: usize, mode: i32) -> Result<Vec<f32>, String> {
+        if let DevArenas::PagedQ(pg) = &self.bufs.arenas {
+            let ng = self.sweeps.len().saturating_sub(1);
+            if ng > 0 {
+                pg.upload_group_eval(0, 0)?;
+                pg.ready_for_compute[0].record(&pg.dma_stream)?;
+                for g in 0..ng {
+                    let slot = g & 1;
+                    let next = g + 1;
+                    if next < ng {
+                        let nslot = next & 1;
+                        pg.upload_group_eval(next, nslot)?;
+                        pg.ready_for_compute[nslot].record(&pg.dma_stream)?;
+                    }
+                    pg.ready_for_compute[slot].wait(&self.stream)?;
+                    self.down_with_slot(g + 1, 1, -1, slot)?;
+                    self.up_with_slot(g + 1, p, mode, slot)?;
+                    pg.done_compute[slot].record(&self.stream)?;
+                    pg.done_compute[slot].wait(&pg.dma_stream)?;
+                }
+            }
+            self.up_with_slot(0, p, mode, 0)?;
+            return self.root_values(p);
+        }
         for s in 1..self.sweeps.len() {
             if !self.groups_resident() {
                 self.down(s, 1, -1)?;
@@ -2601,6 +3221,198 @@ impl MwGpuSolver {
                     }
                 }
             }
+            DevArenas::PagedQ(pg) => {
+                // Wait for all async writebacks into pinned host RAM.
+                self.stream.synchronize().map_err(e)?;
+                pg.dma_stream.synchronize().map_err(e)?;
+                let rc = pg.river_mode.is_compact();
+                let u16_s = pg.river_mode.uses_u16_strat();
+
+                let unpack_signed = |p: usize,
+                                     root_ft: &CudaSlice<i16>,
+                                     root_rv: &CudaSlice<i8>,
+                                     host_ft: &PinnedBytes,
+                                     host_rv: &PinnedBytes,
+                                     sc_dev: &CudaSlice<f32>,
+                                     dst: &mut Store|
+                 -> Result<(), String> {
+                    if ds[p] == 0 {
+                        return Ok(());
+                    }
+                    let sc_h = st.clone_dtoh(&sc_dev.slice(0..nn)).map_err(e)?;
+                    let r_ft = st.clone_dtoh(root_ft).map_err(e)?;
+                    let r_rv = if rc {
+                        st.clone_dtoh(root_rv).map_err(e)?
+                    } else {
+                        Vec::new()
+                    };
+                    let Store::I16 { q, scale } = dst else {
+                        unreachable!()
+                    };
+                    let qdst = q.as_mut_slice();
+                    let sdst = scale.as_mut_slice();
+                    let nh = self.spot.hands[p].len();
+                    for (ni, node) in self.spot.tree.nodes.iter().enumerate() {
+                        if node.kind != KIND_ACTION || node.player as usize != p || !self.swept[ni]
+                        {
+                            continue;
+                        }
+                        sdst[ni] = sc_h[ni];
+                        let k = node.num_children as usize * nh;
+                        let h_off = node.data_offset as usize;
+                        let d_off = pg.node_off[ni] as usize;
+                        let sw = pg.node_sweep[ni] as usize;
+                        if rc && node.street >= 2 {
+                            let src_rv: &[i8] = if sw == 0 {
+                                &r_rv[d_off..d_off + k]
+                            } else {
+                                let g = sw - 1;
+                                let gslice = unsafe {
+                                    host_rv.slice_at::<i8>(
+                                        pg.host.rv_i8_off[p][g],
+                                        pg.host.rv_elems[p][g],
+                                    )
+                                };
+                                &gslice[d_off..d_off + k]
+                            };
+                            for (dst_e, &q8) in
+                                qdst[h_off..h_off + k].iter_mut().zip(src_rv.iter())
+                            {
+                                let t = q8 as f32 * (1.0 / 127.0);
+                                *dst_e = (t * t.abs() * 32767.0).round() as i16;
+                            }
+                        } else {
+                            let src_ft: &[i16] = if sw == 0 {
+                                &r_ft[d_off..d_off + k]
+                            } else {
+                                let g = sw - 1;
+                                let gslice = unsafe {
+                                    host_ft.slice_at::<i16>(
+                                        pg.host.ft_off[p][g],
+                                        pg.host.ft_elems[p][g],
+                                    )
+                                };
+                                &gslice[d_off..d_off + k]
+                            };
+                            qdst[h_off..h_off + k].copy_from_slice(src_ft);
+                        }
+                    }
+                    Ok(())
+                };
+
+                for p in 0..NP {
+                    unpack_signed(
+                        p,
+                        &pg.root.reg[p],
+                        &pg.root.reg_rv[p],
+                        &pg.host.reg_ft[p],
+                        &pg.host.reg_rv[p],
+                        &pg.rsc[p],
+                        &mut s.regrets[p],
+                    )?;
+                    if ds[p] == 0 {
+                        continue;
+                    }
+                    let sc_h = st.clone_dtoh(&pg.ssc[p].slice(0..nn)).map_err(e)?;
+                    let r_ft = st.clone_dtoh(&pg.root.str[p]).map_err(e)?;
+                    let (r_rv_u8, r_rv_u16) = if rc {
+                        match &pg.root.str_rv[p] {
+                            DevRiverStrat::U8(buf) => (st.clone_dtoh(buf).map_err(e)?, Vec::new()),
+                            DevRiverStrat::U16(buf) => (Vec::new(), st.clone_dtoh(buf).map_err(e)?),
+                        }
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    let Store::U16 { q, scale } = &mut s.strat[p] else {
+                        unreachable!()
+                    };
+                    let qdst = q.as_mut_slice();
+                    let sdst = scale.as_mut_slice();
+                    let nh = self.spot.hands[p].len();
+                    for (ni, node) in self.spot.tree.nodes.iter().enumerate() {
+                        if node.kind != KIND_ACTION || node.player as usize != p || !self.swept[ni]
+                        {
+                            continue;
+                        }
+                        sdst[ni] = sc_h[ni];
+                        let k = node.num_children as usize * nh;
+                        let h_off = node.data_offset as usize;
+                        let d_off = pg.node_off[ni] as usize;
+                        let sw = pg.node_sweep[ni] as usize;
+                        if rc && node.street >= 2 {
+                            if u16_s {
+                                let src: &[u16] = if sw == 0 {
+                                    &r_rv_u16[d_off..d_off + k]
+                                } else {
+                                    let g = sw - 1;
+                                    let gslice = unsafe {
+                                        pg.host.str_rv[p].slice_at::<u16>(
+                                            pg.host.rv_str_off[p][g],
+                                            pg.host.rv_elems[p][g],
+                                        )
+                                    };
+                                    &gslice[d_off..d_off + k]
+                                };
+                                qdst[h_off..h_off + k].copy_from_slice(src);
+                            } else {
+                                let src: &[u8] = if sw == 0 {
+                                    &r_rv_u8[d_off..d_off + k]
+                                } else {
+                                    let g = sw - 1;
+                                    let gslice = unsafe {
+                                        pg.host.str_rv[p].slice_at::<u8>(
+                                            pg.host.rv_str_off[p][g],
+                                            pg.host.rv_elems[p][g],
+                                        )
+                                    };
+                                    &gslice[d_off..d_off + k]
+                                };
+                                for (dst_e, &q8) in
+                                    qdst[h_off..h_off + k].iter_mut().zip(src.iter())
+                                {
+                                    let t = q8 as f32 * (1.0 / 255.0);
+                                    *dst_e = (t * t * 65535.0).round() as u16;
+                                }
+                            }
+                        } else {
+                            let src_ft: &[u16] = if sw == 0 {
+                                &r_ft[d_off..d_off + k]
+                            } else {
+                                let g = sw - 1;
+                                let gslice = unsafe {
+                                    pg.host.str_ft[p].slice_at::<u16>(
+                                        pg.host.ft_off[p][g],
+                                        pg.host.ft_elems[p][g],
+                                    )
+                                };
+                                &gslice[d_off..d_off + k]
+                            };
+                            qdst[h_off..h_off + k].copy_from_slice(src_ft);
+                        }
+                    }
+                }
+                if let (Some(r_prd), Some(r_prd_rv), Some(h_prd), Some(h_prd_rv), Some(psc_dev)) = (
+                    &pg.root.prd,
+                    &pg.root.prd_rv,
+                    &pg.host.prd_ft,
+                    &pg.host.prd_rv,
+                    &pg.psc,
+                ) {
+                    let mut host: [Store; NP] = std::array::from_fn(|p| Store::i16(ds[p], nn));
+                    for p in 0..NP {
+                        unpack_signed(
+                            p,
+                            &r_prd[p],
+                            &r_prd_rv[p],
+                            &h_prd[p],
+                            &h_prd_rv[p],
+                            &psc_dev[p],
+                            &mut host[p],
+                        )?;
+                    }
+                    preds = Some(host);
+                }
+            }
         }
         s.preds = preds.map(Box::new);
         Ok(s)
@@ -2667,6 +3479,436 @@ fn upload_runs<T: DeviceRepr + ValidAsZeroBits + Copy>(
         [r] => upload(stream, &host[r.host..r.host + r.len], 1),
         _ => upload(stream, &gather(runs, host), 1),
     }
+}
+
+/// Allocate pinned-RAM group arenas + 2-slot double-buffered VRAM ring buffers
+/// + permanently-resident root (`s = 0`) arenas and per-node scale arrays.
+#[allow(clippy::too_many_arguments)]
+fn upload_paged_arenas(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    spot: &MwSpot,
+    layout: &Layout,
+    river_mode: RiverMode,
+    algo: Algorithm,
+    init: Option<&MwSolver>,
+    node_off: &[u64],
+    node_sweep: &[u16],
+    sweep_ft_len: &[[usize; NP]],
+    sweep_rv_len: &[[usize; NP]],
+) -> Result<DevArenas, String> {
+    let nn = spot.tree.nodes.len();
+    let pcfr = algo == Algorithm::PcfrPlus;
+    let rc = river_mode.is_compact();
+    let u16_s = river_mode.uses_u16_strat();
+    let rv_str_b = if u16_s { 2usize } else { 1usize };
+    let ng = sweep_ft_len.len().saturating_sub(1);
+    let source = |p: usize, which: usize| -> Option<&Store> {
+        let s = init?;
+        let store = match which {
+            0 => &s.regrets[p],
+            1 => &s.strat[p],
+            _ => &s.preds.as_ref()?[p],
+        };
+        if store.is_blank() {
+            None
+        } else {
+            Some(store)
+        }
+    };
+
+    // Layout pinned host buffers across groups g = 0..ng (256-byte aligned slices).
+    let mut ft_off: [Vec<usize>; NP] = std::array::from_fn(|_| Vec::with_capacity(ng));
+    let mut ft_elems: [Vec<usize>; NP] = std::array::from_fn(|_| Vec::with_capacity(ng));
+    let mut rv_i8_off: [Vec<usize>; NP] = std::array::from_fn(|_| Vec::with_capacity(ng));
+    let mut rv_str_off: [Vec<usize>; NP] = std::array::from_fn(|_| Vec::with_capacity(ng));
+    let mut rv_elems: [Vec<usize>; NP] = std::array::from_fn(|_| Vec::with_capacity(ng));
+    let mut ft_total_b = [0usize; NP];
+    let mut rv_i8_total_b = [0usize; NP];
+    let mut rv_str_total_b = [0usize; NP];
+    let mut max_ft = [0usize; NP];
+    let mut max_rv = [0usize; NP];
+    for g in 0..ng {
+        for p in 0..NP {
+            let fe = sweep_ft_len[g + 1][p];
+            let re = sweep_rv_len[g + 1][p];
+            ft_off[p].push(ft_total_b[p]);
+            ft_elems[p].push(fe);
+            ft_total_b[p] += align_up(fe * 2, 256);
+            rv_i8_off[p].push(rv_i8_total_b[p]);
+            rv_str_off[p].push(rv_str_total_b[p]);
+            rv_elems[p].push(re);
+            rv_i8_total_b[p] += align_up(re, 256);
+            rv_str_total_b[p] += align_up(re * rv_str_b, 256);
+            max_ft[p] = max_ft[p].max(fe);
+            max_rv[p] = max_rv[p].max(re);
+        }
+    }
+
+    let mut reg_ft: [PinnedBytes; NP] = [
+        PinnedBytes::new_zeroed(ctx, ft_total_b[0])?,
+        PinnedBytes::new_zeroed(ctx, ft_total_b[1])?,
+        PinnedBytes::new_zeroed(ctx, ft_total_b[2])?,
+    ];
+    let mut str_ft: [PinnedBytes; NP] = [
+        PinnedBytes::new_zeroed(ctx, ft_total_b[0])?,
+        PinnedBytes::new_zeroed(ctx, ft_total_b[1])?,
+        PinnedBytes::new_zeroed(ctx, ft_total_b[2])?,
+    ];
+    let mut prd_ft: Option<[PinnedBytes; NP]> = if pcfr {
+        Some([
+            PinnedBytes::new_zeroed(ctx, ft_total_b[0])?,
+            PinnedBytes::new_zeroed(ctx, ft_total_b[1])?,
+            PinnedBytes::new_zeroed(ctx, ft_total_b[2])?,
+        ])
+    } else {
+        None
+    };
+    let mut reg_rv: [PinnedBytes; NP] = [
+        PinnedBytes::new_zeroed(ctx, if rc { rv_i8_total_b[0] } else { 1 })?,
+        PinnedBytes::new_zeroed(ctx, if rc { rv_i8_total_b[1] } else { 1 })?,
+        PinnedBytes::new_zeroed(ctx, if rc { rv_i8_total_b[2] } else { 1 })?,
+    ];
+    let mut str_rv: [PinnedBytes; NP] = [
+        PinnedBytes::new_zeroed(ctx, if rc { rv_str_total_b[0] } else { 1 })?,
+        PinnedBytes::new_zeroed(ctx, if rc { rv_str_total_b[1] } else { 1 })?,
+        PinnedBytes::new_zeroed(ctx, if rc { rv_str_total_b[2] } else { 1 })?,
+    ];
+    let mut prd_rv: Option<[PinnedBytes; NP]> = if pcfr {
+        Some([
+            PinnedBytes::new_zeroed(ctx, if rc { rv_i8_total_b[0] } else { 1 })?,
+            PinnedBytes::new_zeroed(ctx, if rc { rv_i8_total_b[1] } else { 1 })?,
+            PinnedBytes::new_zeroed(ctx, if rc { rv_i8_total_b[2] } else { 1 })?,
+        ])
+    } else {
+        None
+    };
+
+    let mut rsc: [Vec<f32>; NP] = std::array::from_fn(|_| vec![0f32; nn]);
+    let mut ssc: [Vec<f32>; NP] = std::array::from_fn(|_| vec![0f32; nn]);
+    let mut psc: Option<[Vec<f32>; NP]> = if pcfr {
+        Some(std::array::from_fn(|_| vec![0f32; nn]))
+    } else {
+        None
+    };
+
+    let quant_i8_sqrt = |v: f32, max_v: f32| -> i8 {
+        if v == 0.0 || v.is_nan() || !(max_v > 0.0) {
+            return 0;
+        }
+        let av = v.abs();
+        if av >= max_v {
+            return if v > 0.0 { 127 } else { -127 };
+        }
+        let q = ((av / max_v).sqrt() * 127.0).round() as i32;
+        let q = q.min(127) as i8;
+        if v > 0.0 {
+            q
+        } else {
+            -q
+        }
+    };
+
+    let mut root_reg_ft: [Vec<i16>; NP] =
+        std::array::from_fn(|p| vec![0i16; sweep_ft_len[0][p]]);
+    let mut root_reg_rv: [Vec<i8>; NP] =
+        std::array::from_fn(|p| vec![0i8; if rc { sweep_rv_len[0][p] } else { 0 }]);
+    let mut root_str_ft: [Vec<u16>; NP] =
+        std::array::from_fn(|p| vec![0u16; sweep_ft_len[0][p]]);
+    let mut root_str_rv_u8: [Vec<u8>; NP] =
+        std::array::from_fn(|p| vec![0u8; if rc && !u16_s { sweep_rv_len[0][p] } else { 0 }]);
+    let mut root_str_rv_u16: [Vec<u16>; NP] =
+        std::array::from_fn(|p| vec![0u16; if rc && u16_s { sweep_rv_len[0][p] } else { 0 }]);
+    let mut root_prd_ft: [Vec<i16>; NP] =
+        std::array::from_fn(|p| vec![0i16; if pcfr { sweep_ft_len[0][p] } else { 0 }]);
+    let mut root_prd_rv: [Vec<i8>; NP] =
+        std::array::from_fn(|p| vec![0i8; if pcfr && rc { sweep_rv_len[0][p] } else { 0 }]);
+
+    let fill_signed = |p: usize,
+                       which: usize,
+                       dst_sc: &mut [f32],
+                       r_ft: &mut [i16],
+                       r_rv: &mut [i8],
+                       h_ft: &mut PinnedBytes,
+                       h_rv: &mut PinnedBytes| {
+        let Some(store) = source(p, which) else {
+            return;
+        };
+        let nh = spot.hands[p].len();
+        let mut buf = Vec::new();
+        for (ni, node) in spot.tree.nodes.iter().enumerate() {
+            if node.kind != KIND_ACTION || node.player as usize != p || !layout.swept(ni) {
+                continue;
+            }
+            let k = node.num_children as usize * nh;
+            let d_off = node_off[ni] as usize;
+            let sw = node_sweep[ni] as usize;
+            buf.resize(k, 0.0);
+            unsafe { store.read_f32(ni as u32, node.data_offset, k, &mut buf) };
+            if rc && node.street >= 2 {
+                let max_v = buf
+                    .iter()
+                    .copied()
+                    .filter(|x| x.is_finite())
+                    .fold(0f32, |m, x| m.max(x.abs()));
+                dst_sc[ni] = max_v;
+                let dst_slice: &mut [i8] = if sw == 0 {
+                    &mut r_rv[d_off..d_off + k]
+                } else {
+                    let g = sw - 1;
+                    let gslice =
+                        unsafe { h_rv.slice_at_mut::<i8>(rv_i8_off[p][g], rv_elems[p][g]) };
+                    &mut gslice[d_off..d_off + k]
+                };
+                for (dst_e, &v) in dst_slice.iter_mut().zip(buf.iter()) {
+                    *dst_e = quant_i8_sqrt(v, max_v);
+                }
+            } else {
+                let dst_slice: &mut [i16] = if sw == 0 {
+                    &mut r_ft[d_off..d_off + k]
+                } else {
+                    let g = sw - 1;
+                    let gslice =
+                        unsafe { h_ft.slice_at_mut::<i16>(ft_off[p][g], ft_elems[p][g]) };
+                    &mut gslice[d_off..d_off + k]
+                };
+                dst_sc[ni] = crate::store::encode_i16(&buf, dst_slice);
+            }
+        }
+    };
+
+    for p in 0..NP {
+        fill_signed(
+            p,
+            0,
+            &mut rsc[p],
+            &mut root_reg_ft[p],
+            &mut root_reg_rv[p],
+            &mut reg_ft[p],
+            &mut reg_rv[p],
+        );
+        if pcfr {
+            fill_signed(
+                p,
+                2,
+                &mut psc.as_mut().unwrap()[p],
+                &mut root_prd_ft[p],
+                &mut root_prd_rv[p],
+                &mut prd_ft.as_mut().unwrap()[p],
+                &mut prd_rv.as_mut().unwrap()[p],
+            );
+        }
+        if let Some(store) = source(p, 1) {
+            let nh = spot.hands[p].len();
+            let mut buf = Vec::new();
+            for (ni, node) in spot.tree.nodes.iter().enumerate() {
+                if node.kind != KIND_ACTION || node.player as usize != p || !layout.swept(ni) {
+                    continue;
+                }
+                let k = node.num_children as usize * nh;
+                let d_off = node_off[ni] as usize;
+                let sw = node_sweep[ni] as usize;
+                buf.resize(k, 0.0);
+                unsafe { store.read_f32(ni as u32, node.data_offset, k, &mut buf) };
+                if rc && node.street >= 2 {
+                    if u16_s {
+                        let dst_slice: &mut [u16] = if sw == 0 {
+                            &mut root_str_rv_u16[p][d_off..d_off + k]
+                        } else {
+                            let g = sw - 1;
+                            let gslice = unsafe {
+                                str_rv[p].slice_at_mut::<u16>(rv_str_off[p][g], rv_elems[p][g])
+                            };
+                            &mut gslice[d_off..d_off + k]
+                        };
+                        ssc[p][ni] = crate::store::encode_u16(&buf, dst_slice);
+                    } else {
+                        let max_v = buf
+                            .iter()
+                            .copied()
+                            .filter(|x| x.is_finite() && *x > 0.0)
+                            .fold(0f32, f32::max);
+                        ssc[p][ni] = max_v;
+                        let dst_slice: &mut [u8] = if sw == 0 {
+                            &mut root_str_rv_u8[p][d_off..d_off + k]
+                        } else {
+                            let g = sw - 1;
+                            let gslice = unsafe {
+                                str_rv[p].slice_at_mut::<u8>(rv_str_off[p][g], rv_elems[p][g])
+                            };
+                            &mut gslice[d_off..d_off + k]
+                        };
+                        for (dst_e, &v) in dst_slice.iter_mut().zip(buf.iter()) {
+                            *dst_e = if !(max_v > 0.0) || v <= 0.0 || v.is_nan() {
+                                0u8
+                            } else if v >= max_v {
+                                255u8
+                            } else {
+                                ((v / max_v).sqrt() * 255.0).round().clamp(0.0, 255.0) as u8
+                            };
+                        }
+                    }
+                } else {
+                    let dst_slice: &mut [u16] = if sw == 0 {
+                        &mut root_str_ft[p][d_off..d_off + k]
+                    } else {
+                        let g = sw - 1;
+                        let gslice =
+                            unsafe { str_ft[p].slice_at_mut::<u16>(ft_off[p][g], ft_elems[p][g]) };
+                        &mut gslice[d_off..d_off + k]
+                    };
+                    ssc[p][ni] = crate::store::encode_u16(&buf, dst_slice);
+                }
+            }
+        }
+    }
+
+    let up_rv_str = |p: usize| -> Result<DevRiverStrat, String> {
+        if u16_s {
+            Ok(DevRiverStrat::U16(upload(
+                stream,
+                &root_str_rv_u16[p],
+                root_str_rv_u16[p].len(),
+            )?))
+        } else {
+            Ok(DevRiverStrat::U8(upload(
+                stream,
+                &root_str_rv_u8[p],
+                root_str_rv_u8[p].len(),
+            )?))
+        }
+    };
+    let root = MwArenaSlice {
+        reg: [
+            upload(stream, &root_reg_ft[0], root_reg_ft[0].len())?,
+            upload(stream, &root_reg_ft[1], root_reg_ft[1].len())?,
+            upload(stream, &root_reg_ft[2], root_reg_ft[2].len())?,
+        ],
+        str: [
+            upload(stream, &root_str_ft[0], root_str_ft[0].len())?,
+            upload(stream, &root_str_ft[1], root_str_ft[1].len())?,
+            upload(stream, &root_str_ft[2], root_str_ft[2].len())?,
+        ],
+        prd: if pcfr {
+            Some([
+                upload(stream, &root_prd_ft[0], root_prd_ft[0].len())?,
+                upload(stream, &root_prd_ft[1], root_prd_ft[1].len())?,
+                upload(stream, &root_prd_ft[2], root_prd_ft[2].len())?,
+            ])
+        } else {
+            None
+        },
+        reg_rv: [
+            upload(stream, &root_reg_rv[0], root_reg_rv[0].len())?,
+            upload(stream, &root_reg_rv[1], root_reg_rv[1].len())?,
+            upload(stream, &root_reg_rv[2], root_reg_rv[2].len())?,
+        ],
+        str_rv: [up_rv_str(0)?, up_rv_str(1)?, up_rv_str(2)?],
+        prd_rv: if pcfr {
+            Some([
+                upload(stream, &root_prd_rv[0], root_prd_rv[0].len())?,
+                upload(stream, &root_prd_rv[1], root_prd_rv[1].len())?,
+                upload(stream, &root_prd_rv[2], root_prd_rv[2].len())?,
+            ])
+        } else {
+            None
+        },
+    };
+
+    let alloc_ring_slot = || -> Result<MwArenaSlice, String> {
+        let mk_rv_str = |p: usize| -> Result<DevRiverStrat, String> {
+            let n = if rc { max_rv[p] } else { 0 };
+            if u16_s {
+                Ok(DevRiverStrat::U16(upload::<u16>(stream, &[], n)?))
+            } else {
+                Ok(DevRiverStrat::U8(upload::<u8>(stream, &[], n)?))
+            }
+        };
+        Ok(MwArenaSlice {
+            reg: [
+                upload::<i16>(stream, &[], max_ft[0])?,
+                upload::<i16>(stream, &[], max_ft[1])?,
+                upload::<i16>(stream, &[], max_ft[2])?,
+            ],
+            str: [
+                upload::<u16>(stream, &[], max_ft[0])?,
+                upload::<u16>(stream, &[], max_ft[1])?,
+                upload::<u16>(stream, &[], max_ft[2])?,
+            ],
+            prd: if pcfr {
+                Some([
+                    upload::<i16>(stream, &[], max_ft[0])?,
+                    upload::<i16>(stream, &[], max_ft[1])?,
+                    upload::<i16>(stream, &[], max_ft[2])?,
+                ])
+            } else {
+                None
+            },
+            reg_rv: [
+                upload::<i8>(stream, &[], if rc { max_rv[0] } else { 0 })?,
+                upload::<i8>(stream, &[], if rc { max_rv[1] } else { 0 })?,
+                upload::<i8>(stream, &[], if rc { max_rv[2] } else { 0 })?,
+            ],
+            str_rv: [mk_rv_str(0)?, mk_rv_str(1)?, mk_rv_str(2)?],
+            prd_rv: if pcfr {
+                Some([
+                    upload::<i8>(stream, &[], if rc { max_rv[0] } else { 0 })?,
+                    upload::<i8>(stream, &[], if rc { max_rv[1] } else { 0 })?,
+                    upload::<i8>(stream, &[], if rc { max_rv[2] } else { 0 })?,
+                ])
+            } else {
+                None
+            },
+        })
+    };
+    let ring = [alloc_ring_slot()?, alloc_ring_slot()?];
+    let dma_stream = ctx.new_stream().map_err(e)?;
+    let ready_for_compute = [GpuEvent::new(ctx)?, GpuEvent::new(ctx)?];
+    let done_compute = [GpuEvent::new(ctx)?, GpuEvent::new(ctx)?];
+
+    let psc_dev = match &psc {
+        Some(v) => Some([
+            upload(stream, &v[0], nn)?,
+            upload(stream, &v[1], nn)?,
+            upload(stream, &v[2], nn)?,
+        ]),
+        None => None,
+    };
+
+    Ok(DevArenas::PagedQ(Box::new(MwPagedArenas {
+        root,
+        ring,
+        rsc: [
+            upload(stream, &rsc[0], nn)?,
+            upload(stream, &rsc[1], nn)?,
+            upload(stream, &rsc[2], nn)?,
+        ],
+        ssc: [
+            upload(stream, &ssc[0], nn)?,
+            upload(stream, &ssc[1], nn)?,
+            upload(stream, &ssc[2], nn)?,
+        ],
+        psc: psc_dev,
+        river_mode,
+        host: MwPagedHostBufs {
+            reg_ft,
+            str_ft,
+            prd_ft,
+            reg_rv,
+            str_rv,
+            prd_rv,
+            ft_off,
+            ft_elems,
+            rv_i8_off,
+            rv_str_off,
+            rv_elems,
+        },
+        dma_stream,
+        ready_for_compute,
+        done_compute,
+        node_off: node_off.to_vec(),
+        node_sweep: node_sweep.to_vec(),
+    })))
 }
 
 /// Device arenas: zeros, or uploaded from a CPU solver (converted to the
@@ -3576,8 +4818,71 @@ mod tests {
         }
     }
 
-    /// Planning alone (no device): grouping kicks in under a small budget
-    /// and fails cleanly under a tiny one.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_mw_paged_matches_resident() {
+        // Verify paged double-buffered ring-buffer arenas match resident GPU
+        // and CPU eval across suit-isomorphic (Ks9s4c) and rainbow (Ks9d4c)
+        // flops, DCFR & PCFR+, all three river modes + u16 reach, and resume.
+        let cases = [
+            ("Ks9s4c", Algorithm::Dcfr, RiverMode::Exact, false),
+            ("Ks9s4c", Algorithm::Dcfr, RiverMode::I8RegretU16Strat, true),
+            ("Ks9s4c", Algorithm::Dcfr, RiverMode::CompactSqrt, true),
+            ("Ks9s4c", Algorithm::PcfrPlus, RiverMode::CompactSqrt, true),
+            ("Ks9d4c", Algorithm::Dcfr, RiverMode::CompactSqrt, true),
+        ];
+        for (board, algo, mode, cr) in cases {
+            let sp = spot(board, [60.0; 3], "50", "a", 0.0);
+            let res_o = MwGpuOptions {
+                storage: Some(Storage::Compressed),
+                max_cards_per_group: Some(4),
+                river_mode: Some(mode),
+                compact_reach: Some(cr),
+                paged_arenas: Some(false),
+                ..Default::default()
+            };
+            let pg_o = MwGpuOptions {
+                paged_arenas: Some(true),
+                ..res_o.clone()
+            };
+            let mut g_res = MwGpuSolver::with_options(sp.clone(), algo, &res_o).unwrap();
+            let mut g_pg = MwGpuSolver::with_options(sp.clone(), algo, &pg_o).unwrap();
+            assert!(!g_res.is_paged());
+            assert!(g_pg.is_paged());
+            assert!(g_pg.pinned_host_bytes() > 0);
+            assert!(
+                g_pg.device_bytes() < g_res.device_bytes(),
+                "{board} {algo:?} {mode:?}: paged {} >= resident {}",
+                g_pg.device_bytes(),
+                g_res.device_bytes()
+            );
+            for _ in 0..15 {
+                g_res.iterate().unwrap();
+                g_pg.iterate().unwrap();
+            }
+            let label = format!("mw_paged {board} {algo:?} {mode:?}");
+            assert_eval_matches(&mut g_pg, &label);
+            let e_res = g_res.progress(0.0).unwrap().exploit_pct_pot;
+            let e_pg = g_pg.progress(0.0).unwrap().exploit_pct_pot;
+            println!("{label}: res={e_res:.4}% pg={e_pg:.4}% | {}", g_pg.describe());
+            assert!(
+                (e_res - e_pg).abs() < 0.05 * e_res.max(1.0),
+                "{label}: resident {e_res:.4}% vs paged {e_pg:.4}%"
+            );
+            // Warm-start resume round-trip into paged mode.
+            let cpu = g_pg.to_cpu().unwrap();
+            let mut g_pg2 = MwGpuSolver::from_solver_with(&cpu, &pg_o).unwrap();
+            assert!(g_pg2.is_paged());
+            assert_eval_matches(&mut g_pg2, &format!("{label} resumed"));
+            for _ in 0..5 {
+                g_pg2.iterate().unwrap();
+            }
+            assert_eval_matches(&mut g_pg2, &format!("{label} resumed+5"));
+        }
+    }
+
+    /// Planning alone (no device): grouping and paging kick in under a small
+    /// budget and fail cleanly under a tiny one.
     #[test]
     fn plan_groups_under_budget() {
         let sp = spot("Ks9d4c", [60.0; 3], "50", "a", 0.0);
@@ -3586,7 +4891,7 @@ mod tests {
         let o = MwGpuOptions::default();
         let (full, min) = estimate_device_bytes(&sp, Algorithm::Dcfr);
         assert!(min < full);
-        let (s, g, b) = choose(
+        let (s, g, b, paged) = choose(
             &sp,
             &layout,
             Algorithm::Dcfr,
@@ -3597,9 +4902,9 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((s, g.len()), (Storage::F32, 1));
+        assert_eq!((s, g.len(), paged), (Storage::F32, 1, false));
         assert!(b.total() <= full);
-        let (s, g, b) = choose(
+        let (s, g, b, paged) = choose(
             &sp,
             &layout,
             Algorithm::Dcfr,
@@ -3610,7 +4915,10 @@ mod tests {
             false,
         )
         .unwrap();
-        println!("full {full}, min {min}: {s:?}, {} groups, {b:?}", g.len());
+        println!(
+            "full {full}, min {min}: {s:?}, {} groups, paged={paged}, {b:?}",
+            g.len()
+        );
         assert!(
             g.len() > 1 && b.total() <= min,
             "{} groups, {} > {}",
@@ -3625,6 +4933,7 @@ mod tests {
             &g,
             Storage::Compressed,
             RiverMode::Exact,
+            paged,
         )
         .unwrap();
         assert_eq!(plan.sweeps.len(), g.len() + 1);
@@ -3632,7 +4941,7 @@ mod tests {
             storage: Some(Storage::Compressed),
             ..Default::default()
         };
-        let (_, g, b_exact) = choose(
+        let (_, g, b_exact, _) = choose(
             &sp,
             &layout,
             Algorithm::Dcfr,
@@ -3644,7 +4953,7 @@ mod tests {
         )
         .unwrap();
         assert!(g.len() <= 49);
-        let (_, _, b_compact) = choose(
+        let (_, _, b_compact, _) = choose(
             &sp,
             &layout,
             Algorithm::Dcfr,
@@ -3657,11 +4966,27 @@ mod tests {
         .unwrap();
         assert!(b_compact.arenas < b_exact.arenas);
         assert!(b_compact.reach < b_exact.reach);
+        let pg_opts = MwGpuOptions {
+            paged_arenas: Some(true),
+            ..Default::default()
+        };
+        let (_, g_pg, b_pg, is_pg) = choose(
+            &sp,
+            &layout,
+            Algorithm::Dcfr,
+            full,
+            &pg_opts,
+            rivers,
+            RiverMode::CompactSqrt,
+            true,
+        )
+        .unwrap();
+        assert!(is_pg && g_pg.len() >= 2 && b_pg.arenas < b_compact.arenas);
         assert!(choose(
             &sp,
             &layout,
             Algorithm::Dcfr,
-            min / 4,
+            min.saturating_sub(HEADROOM) / 4,
             &o,
             rivers,
             RiverMode::Exact,

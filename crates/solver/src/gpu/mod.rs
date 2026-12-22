@@ -8,6 +8,7 @@
 mod arena;
 #[cfg(feature = "preflop-research")]
 mod continuation;
+pub(crate) mod paging;
 pub mod plan;
 #[cfg(feature = "preflop-research")]
 pub use continuation::{StoredContinuationGpu, StoredWorkspace, SymmetricContinuationGpu};
@@ -20,6 +21,7 @@ mod continuation_paging;
 use std::sync::Arc;
 
 use arena::{ArenaLayout, ZeroCheck};
+use paging::{align_up, GpuEvent, PinnedBytes, RING_SLOTS};
 #[cfg(feature = "preflop-research")]
 pub use continuation_paging::{ContinuationWorkspace, PagedContinuationGpu};
 use cudarc::driver::{
@@ -105,6 +107,39 @@ pub struct HuGpuOptions {
     /// (`reach = (q / 65535)^2`), halving reach VRAM and reach bandwidth.
     /// Requires `quantized_arenas`.
     pub compact_reach: Option<bool>,
+    /// Stream compressed turn-group arenas from page-locked host RAM through a
+    /// double-buffered 2-slot VRAM ring buffer. `None` (default): automatic
+    /// fallback when resident arenas exceed VRAM (or `SOLVER_PAGED_ARENAS`).
+    /// `Some(true)`: force paged ring buffer; `Some(false)`: resident only.
+    pub paged_arenas: Option<bool>,
+}
+
+pub fn hu_paged_arenas_from_env() -> Option<bool> {
+    std::env::var("SOLVER_PAGED_ARENAS").ok().and_then(|s| {
+        let t = s.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if t == "0" || t.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+fn hu_compressed_slice_bytes(ft: &[u64; 2], rv: &[u64; 2], river_mode: HuRiverMode) -> u64 {
+    let mut sum = 0u64;
+    for p in 0..2 {
+        sum += ft[p].max(1) * 4;
+        if river_mode.is_compact() {
+            let rv_elems = rv[p].max(1);
+            let s_b = if river_mode.uses_u16_strat() { 2 } else { 1 };
+            sum += rv_elems * (1 + s_b);
+        } else {
+            sum += 2;
+        }
+    }
+    sum
 }
 
 /// Parse a HU river precision mode from CLI/API/env string:
@@ -248,6 +283,7 @@ fn low_memory_options(
         river_compact: None,
         river_mode: None,
         compact_reach: None,
+        paged_arenas: None,
     }
 }
 
@@ -297,6 +333,7 @@ pub fn estimate_quantized_low_memory_bytes(spot: &crate::game::Spot, use_iso: bo
 struct LayoutChoice {
     full_arenas: bool,
     groups: Option<(HuLayout, Vec<Vec<u8>>)>,
+    paged: bool,
     bytes: HuGpuBytes,
 }
 
@@ -407,11 +444,13 @@ fn choose_layout(
     };
     let resident_need =
         resident.reach + resident.cfv + resident.arenas + read + check_tables + HEADROOM;
+    let want_paged = o.paged_arenas.or_else(hu_paged_arenas_from_env);
     let resident_choice = || {
         if resident_need <= budget {
             Ok(LayoutChoice {
                 full_arenas: full,
                 groups: None,
+                paged: false,
                 bytes: resident,
             })
         } else {
@@ -423,7 +462,9 @@ fn choose_layout(
         }
     };
     let k = o.max_cards_per_group;
-    if legacy || k == Some(0) || (k.is_none() && resident_need <= budget) {
+    if want_paged != Some(true)
+        && (legacy || k == Some(0) || (k.is_none() && resident_need <= budget))
+    {
         return resident_choice();
     }
     if let Some(why) = blocker {
@@ -433,11 +474,23 @@ fn choose_layout(
                 resident,
                 Vec::new(),
             )),
+            None if want_paged == Some(true) => Err(nofit(
+                format!("paged GPU arenas unavailable: {why}"),
+                resident,
+                Vec::new(),
+            )),
             None => resident_choice(),
         };
     }
     let layout = HuLayout::from_plan(spot, plan);
     if layout.cards.is_empty() {
+        if want_paged == Some(true) {
+            return Err(nofit(
+                "paged GPU arenas require a flop/turn spot with >= 2 first-layer cards".into(),
+                resident,
+                Vec::new(),
+            ));
+        }
         return resident_choice(); // no chance layer below the root: nothing to group
     }
     let arenas = if o.full_arenas == Some(true) {
@@ -462,46 +515,146 @@ fn choose_layout(
         }
     };
     let full_g = o.full_arenas == Some(true);
-    let groups = match k {
-        Some(k) => layout.chunks(k),
-        None => {
-            let fixed = arenas + tables + HEADROOM;
-            let singles = layout.chunks(1);
-            match budget
-                .checked_sub(fixed)
-                .and_then(|scratch| layout.group_cards(scratch))
-            {
-                Some(g) => g,
-                // the greedy pass can miss a fit single cards achieve (parity halves of different groups)
-                None if grouped(&singles).total() <= budget => singles,
-                None => {
-                    let b = grouped(&singles);
-                    let (b, g) = if b.total() < resident.total() {
-                        (b, singles)
-                    } else {
-                        (resident, Vec::new())
-                    };
-                    return Err(nofit(
-                        format!(
-                            "{}{ONE_CARD_PER_GROUP}",
-                            nofit_msg(b.total().min(resident_need), budget)
-                        ),
-                        b,
-                        g,
-                    ));
+    if want_paged != Some(true) {
+        let groups_res: Option<Vec<Vec<u8>>> = match k {
+            Some(k) => {
+                let g = layout.chunks(k);
+                (grouped(&g).total() <= budget).then_some(g)
+            }
+            None => {
+                let fixed = arenas + tables + HEADROOM;
+                let singles = layout.chunks(1);
+                match budget
+                    .checked_sub(fixed)
+                    .and_then(|scratch| layout.group_cards(scratch))
+                {
+                    Some(g) if grouped(&g).total() <= budget => Some(g),
+                    _ if grouped(&singles).total() <= budget => Some(singles),
+                    _ => None,
                 }
             }
+        };
+        if let Some(groups) = groups_res {
+            let bytes = grouped(&groups);
+            return Ok(LayoutChoice {
+                full_arenas: full_g,
+                groups: Some((layout, groups)),
+                paged: false,
+                bytes,
+            });
         }
-    };
-    let bytes = grouped(&groups);
-    if bytes.total() > budget {
-        return Err(nofit(nofit_msg(bytes.total(), budget), bytes, groups));
     }
-    Ok(LayoutChoice {
-        full_arenas: full_g,
-        groups: Some((layout, groups)),
-        bytes,
-    })
+
+    // Pinned-RAM double-buffered ring-buffer paging (quantized arenas only).
+    if quantized && want_paged != Some(false) && layout.cards.len() >= 2 {
+        let (root_ft, root_rv, card_ft, card_rv) = layout.segment_arena_elements(spot, plan);
+        let root_b = hu_compressed_slice_bytes(&root_ft, &root_rv, plan.river_mode);
+        let scales_b = plan.num_nodes as u64 * 16; // rscale[2] + sscale[2]
+        let paged_for = |groups: &[Vec<u8>]| -> (HuGpuBytes, u64) {
+            let (reach_f32, cfv) = layout.grouped_staging(groups);
+            let reach = if compact_reach {
+                reach_f32 / 2
+            } else {
+                reach_f32
+            };
+            let mut max_ft = [0u64; 2];
+            let mut max_rv = [0u64; 2];
+            let mut tot_ft = [0u64; 2];
+            let mut tot_rv = [0u64; 2];
+            for g in groups {
+                let mut g_ft = [0u64; 2];
+                let mut g_rv = [0u64; 2];
+                for &c in g {
+                    for p in 0..2 {
+                        g_ft[p] += card_ft[c as usize][p];
+                        g_rv[p] += card_rv[c as usize][p];
+                    }
+                }
+                for p in 0..2 {
+                    max_ft[p] = max_ft[p].max(g_ft[p]);
+                    max_rv[p] = max_rv[p].max(g_rv[p]);
+                    tot_ft[p] += g_ft[p];
+                    tot_rv[p] += g_rv[p];
+                }
+            }
+            let slot_b = hu_compressed_slice_bytes(&max_ft, &max_rv, plan.river_mode);
+            let host_pinned = hu_compressed_slice_bytes(&tot_ft, &tot_rv, plan.river_mode);
+            (
+                HuGpuBytes {
+                    arenas: root_b + (RING_SLOTS as u64) * slot_b + scales_b,
+                    reach,
+                    cfv,
+                    tables,
+                    read: 0,
+                    headroom: HEADROOM,
+                },
+                host_pinned,
+            )
+        };
+        let candidates: Vec<usize> = match k {
+            Some(c) if c > 0 => vec![c.min(layout.cards.len() / 2).max(1)],
+            _ => vec![12, 8, 6, 4, 3, 2, 1],
+        };
+        for c in candidates {
+            let groups = layout.chunks(c);
+            if groups.len() < 2 {
+                continue;
+            }
+            let (bytes, host_pinned) = paged_for(&groups);
+            if bytes.total() <= budget {
+                if let Some(avail_mb) = crate::sysmem::avail_mem_mb() {
+                    let need_mb = host_pinned as f64 / 1e6;
+                    if need_mb > avail_mb * 0.9 {
+                        return Err(nofit(
+                            format!(
+                                "paged GPU arenas need {:.2} GB of pinned host RAM, over 90% of {:.2} GB available RAM",
+                                host_pinned as f64 / 1e9,
+                                avail_mb / 1e3
+                            ),
+                            bytes,
+                            groups,
+                        ));
+                    }
+                }
+                return Ok(LayoutChoice {
+                    full_arenas: false,
+                    groups: Some((layout, groups)),
+                    paged: true,
+                    bytes,
+                });
+            }
+        }
+        let singles = layout.chunks(1);
+        let (pb, _) = paged_for(&singles);
+        return Err(nofit(
+            format!("{}{ONE_CARD_PER_GROUP}", nofit_msg(pb.total(), budget)),
+            pb,
+            singles,
+        ));
+    } else if want_paged == Some(true) {
+        return Err(nofit(
+            "paged GPU arenas require quantized Storage::Compressed arenas and >= 2 first-layer cards"
+                .into(),
+            resident,
+            Vec::new(),
+        ));
+    }
+
+    let singles = layout.chunks(1);
+    let b = grouped(&singles);
+    let (b, g) = if b.total() < resident.total() {
+        (b, singles)
+    } else {
+        (resident, Vec::new())
+    };
+    Err(nofit(
+        format!(
+            "{}{ONE_CARD_PER_GROUP}",
+            nofit_msg(b.total().min(resident_need), budget)
+        ),
+        b,
+        g,
+    ))
 }
 
 const BLOCK: u32 = 128;
@@ -923,9 +1076,559 @@ pub struct GpuSolver {
     /// `update_locks`, `update_fits` and `ensure_reach_read`; None for `new` /
     /// `new_with_budget` (upstream: the budget is checked at construction only).
     budget: Option<u64>,
+    /// Double-buffered pinned-RAM ring-buffer arenas when paging is active.
+    paged: Option<Box<HuPagedArenas>>,
 
     pub iteration: u32,
     pub algo: Algorithm,
+}
+
+struct HuArenaSlice {
+    reg_ft: [CudaSlice<i16>; 2],
+    reg_rv: [CudaSlice<i8>; 2],
+    str_ft: [CudaSlice<u16>; 2],
+    str_rv: [DevRiverStrat; 2],
+}
+
+impl HuArenaSlice {
+    fn alloc_zeros(
+        stream: &Arc<CudaStream>,
+        ft: [usize; 2],
+        rv: [usize; 2],
+        river_mode: HuRiverMode,
+    ) -> Result<Self, String> {
+        let alloc_rv_str = |len: usize| -> Result<DevRiverStrat, String> {
+            let n = if river_mode.is_compact() {
+                len.max(1)
+            } else {
+                1
+            };
+            if river_mode.uses_u16_strat() {
+                Ok(DevRiverStrat::U16(stream.alloc_zeros::<u16>(n).map_err(e)?))
+            } else {
+                Ok(DevRiverStrat::U8(stream.alloc_zeros::<u8>(n).map_err(e)?))
+            }
+        };
+        let rv_reg = |len: usize| {
+            let n = if river_mode.is_compact() {
+                len.max(1)
+            } else {
+                1
+            };
+            stream.alloc_zeros::<i8>(n).map_err(e)
+        };
+        Ok(Self {
+            reg_ft: [
+                stream.alloc_zeros::<i16>(ft[0].max(1)).map_err(e)?,
+                stream.alloc_zeros::<i16>(ft[1].max(1)).map_err(e)?,
+            ],
+            reg_rv: [rv_reg(rv[0])?, rv_reg(rv[1])?],
+            str_ft: [
+                stream.alloc_zeros::<u16>(ft[0].max(1)).map_err(e)?,
+                stream.alloc_zeros::<u16>(ft[1].max(1)).map_err(e)?,
+            ],
+            str_rv: [alloc_rv_str(rv[0])?, alloc_rv_str(rv[1])?],
+        })
+    }
+
+    fn num_bytes(&self) -> usize {
+        (0..2)
+            .map(|p| {
+                self.reg_ft[p].num_bytes()
+                    + self.reg_rv[p].num_bytes()
+                    + self.str_ft[p].num_bytes()
+                    + self.str_rv[p].num_bytes()
+            })
+            .sum()
+    }
+
+    fn reg_ft_ptr(&self, p: usize, st: &CudaStream) -> u64 {
+        dptr(&self.reg_ft[p], st)
+    }
+    fn reg_rv_ptr(&self, p: usize, st: &CudaStream) -> u64 {
+        dptr(&self.reg_rv[p], st)
+    }
+    fn str_ft_ptr(&self, p: usize, st: &CudaStream) -> u64 {
+        dptr(&self.str_ft[p], st)
+    }
+    fn str_rv_ptr(&self, p: usize, st: &CudaStream) -> u64 {
+        self.str_rv[p].ptr(st)
+    }
+}
+
+struct HuPagedHostBufs {
+    reg_ft: [PinnedBytes; 2],
+    reg_rv: [PinnedBytes; 2],
+    str_ft: [PinnedBytes; 2],
+    str_rv: [PinnedBytes; 2],
+    reg_ft_off: Vec<[usize; 2]>,
+    reg_rv_off: Vec<[usize; 2]>,
+    str_ft_off: Vec<[usize; 2]>,
+    str_rv_off: Vec<[usize; 2]>,
+    ft_len: Vec<[usize; 2]>,
+    rv_len: Vec<[usize; 2]>,
+    pinned_bytes: u64,
+}
+
+struct HuPagedArenas {
+    root: HuArenaSlice,
+    ring: [HuArenaSlice; RING_SLOTS],
+    rscale: [CudaSlice<f32>; 2],
+    sscale: [CudaSlice<f32>; 2],
+    host: HuPagedHostBufs,
+    node_sweep: Vec<u16>,
+    dma_stream: Arc<CudaStream>,
+    ready_for_compute: [GpuEvent; RING_SLOTS],
+    done_compute: [GpuEvent; RING_SLOTS],
+}
+
+impl HuPagedArenas {
+    fn device_bytes(&self) -> u64 {
+        let mut total = self.root.num_bytes() as u64;
+        for slot in &self.ring {
+            total += slot.num_bytes() as u64;
+        }
+        for p in 0..2 {
+            total += (self.rscale[p].num_bytes() + self.sscale[p].num_bytes()) as u64;
+        }
+        total
+    }
+
+    fn upload_group_train(
+        &self,
+        g: usize,
+        p: usize,
+        slot: usize,
+        river_mode: HuRiverMode,
+    ) -> Result<(), String> {
+        let dma = &self.dma_stream;
+        let dst = &self.ring[slot];
+        for q in 0..2 {
+            let n_ft = self.host.ft_len[g][q];
+            if n_ft > 0 {
+                let bytes = n_ft * 2;
+                let off = self.host.reg_ft_off[g][q];
+                self.host.reg_ft[q].copy_htod_async(dst.reg_ft_ptr(q, dma), off, bytes, dma)?;
+            }
+            if river_mode.is_compact() {
+                let n_rv = self.host.rv_len[g][q];
+                if n_rv > 0 {
+                    let off = self.host.reg_rv_off[g][q];
+                    self.host.reg_rv[q].copy_htod_async(dst.reg_rv_ptr(q, dma), off, n_rv, dma)?;
+                }
+            }
+        }
+        let n_ft = self.host.ft_len[g][p];
+        if n_ft > 0 {
+            let bytes = n_ft * 2;
+            let off = self.host.str_ft_off[g][p];
+            self.host.str_ft[p].copy_htod_async(dst.str_ft_ptr(p, dma), off, bytes, dma)?;
+        }
+        if river_mode.is_compact() {
+            let n_rv = self.host.rv_len[g][p];
+            if n_rv > 0 {
+                let elem_b = if river_mode.uses_u16_strat() { 2 } else { 1 };
+                let off = self.host.str_rv_off[g][p];
+                self.host.str_rv[p].copy_htod_async(
+                    dst.str_rv_ptr(p, dma),
+                    off,
+                    n_rv * elem_b,
+                    dma,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn download_group_train(
+        &self,
+        g: usize,
+        p: usize,
+        slot: usize,
+        river_mode: HuRiverMode,
+    ) -> Result<(), String> {
+        let dma = &self.dma_stream;
+        let src = &self.ring[slot];
+        let n_ft = self.host.ft_len[g][p];
+        if n_ft > 0 {
+            let bytes = n_ft * 2;
+            self.host.reg_ft[p].copy_dtoh_async(
+                src.reg_ft_ptr(p, dma),
+                self.host.reg_ft_off[g][p],
+                bytes,
+                dma,
+            )?;
+            self.host.str_ft[p].copy_dtoh_async(
+                src.str_ft_ptr(p, dma),
+                self.host.str_ft_off[g][p],
+                bytes,
+                dma,
+            )?;
+        }
+        if river_mode.is_compact() {
+            let n_rv = self.host.rv_len[g][p];
+            if n_rv > 0 {
+                let elem_b = if river_mode.uses_u16_strat() { 2 } else { 1 };
+                self.host.reg_rv[p].copy_dtoh_async(
+                    src.reg_rv_ptr(p, dma),
+                    self.host.reg_rv_off[g][p],
+                    n_rv,
+                    dma,
+                )?;
+                self.host.str_rv[p].copy_dtoh_async(
+                    src.str_rv_ptr(p, dma),
+                    self.host.str_rv_off[g][p],
+                    n_rv * elem_b,
+                    dma,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn upload_group_eval(
+        &self,
+        g: usize,
+        slot: usize,
+        river_mode: HuRiverMode,
+    ) -> Result<(), String> {
+        let dma = &self.dma_stream;
+        let dst = &self.ring[slot];
+        let elem_b = if river_mode.uses_u16_strat() { 2 } else { 1 };
+        for q in 0..2 {
+            let n_ft = self.host.ft_len[g][q];
+            if n_ft > 0 {
+                let bytes = n_ft * 2;
+                let off = self.host.str_ft_off[g][q];
+                self.host.str_ft[q].copy_htod_async(dst.str_ft_ptr(q, dma), off, bytes, dma)?;
+            }
+            if river_mode.is_compact() {
+                let n_rv = self.host.rv_len[g][q];
+                if n_rv > 0 {
+                    let off = self.host.str_rv_off[g][q];
+                    self.host.str_rv[q].copy_htod_async(
+                        dst.str_rv_ptr(q, dma),
+                        off,
+                        n_rv * elem_b,
+                        dma,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn upload_hu_paged_arenas(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    solver: &Solver,
+    plan: &GpuPlan,
+    river_mode: HuRiverMode,
+) -> Result<HuPagedArenas, String> {
+    let ng = plan.sweeps.len().saturating_sub(1);
+    assert!(ng >= 2, "paged HU arenas require >= 2 groups");
+    let num_nodes = plan.num_nodes;
+    let river_compact = river_mode.is_compact();
+    let str_rv_elem_b = if river_mode.uses_u16_strat() { 2 } else { 1 };
+
+    let root_ft = plan.sweep_ft_len[0];
+    let root_rv = plan.sweep_rv_len[0];
+    let mut max_ft = [0usize; 2];
+    let mut max_rv = [0usize; 2];
+    let mut ft_len = Vec::with_capacity(ng);
+    let mut rv_len = Vec::with_capacity(ng);
+    let mut reg_ft_off = Vec::with_capacity(ng);
+    let mut reg_rv_off = Vec::with_capacity(ng);
+    let mut str_ft_off = Vec::with_capacity(ng);
+    let mut str_rv_off = Vec::with_capacity(ng);
+    let mut cur_rft = [0usize; 2];
+    let mut cur_rrv = [0usize; 2];
+    let mut cur_sft = [0usize; 2];
+    let mut cur_srv = [0usize; 2];
+
+    for g in 0..ng {
+        let fl = plan.sweep_ft_len[g + 1];
+        let rl = plan.sweep_rv_len[g + 1];
+        ft_len.push(fl);
+        rv_len.push(rl);
+        reg_ft_off.push(cur_rft);
+        reg_rv_off.push(cur_rrv);
+        str_ft_off.push(cur_sft);
+        str_rv_off.push(cur_srv);
+        for p in 0..2 {
+            max_ft[p] = max_ft[p].max(fl[p]);
+            max_rv[p] = max_rv[p].max(rl[p]);
+            cur_rft[p] += align_up(fl[p] * 2, 256);
+            cur_sft[p] += align_up(fl[p] * 2, 256);
+            if river_compact {
+                cur_rrv[p] += align_up(rl[p], 256);
+                cur_srv[p] += align_up(rl[p] * str_rv_elem_b, 256);
+            }
+        }
+    }
+
+    let mut host = HuPagedHostBufs {
+        reg_ft: [
+            PinnedBytes::new_zeroed(ctx, cur_rft[0])?,
+            PinnedBytes::new_zeroed(ctx, cur_rft[1])?,
+        ],
+        reg_rv: [
+            PinnedBytes::new_zeroed(ctx, cur_rrv[0])?,
+            PinnedBytes::new_zeroed(ctx, cur_rrv[1])?,
+        ],
+        str_ft: [
+            PinnedBytes::new_zeroed(ctx, cur_sft[0])?,
+            PinnedBytes::new_zeroed(ctx, cur_sft[1])?,
+        ],
+        str_rv: [
+            PinnedBytes::new_zeroed(ctx, cur_srv[0])?,
+            PinnedBytes::new_zeroed(ctx, cur_srv[1])?,
+        ],
+        reg_ft_off,
+        reg_rv_off,
+        str_ft_off,
+        str_rv_off,
+        ft_len,
+        rv_len,
+        pinned_bytes: (cur_rft[0]
+            + cur_rft[1]
+            + cur_rrv[0]
+            + cur_rrv[1]
+            + cur_sft[0]
+            + cur_sft[1]
+            + cur_srv[0]
+            + cur_srv[1]) as u64,
+    };
+
+    let mut root_rft = [vec![0i16; root_ft[0].max(1)], vec![0i16; root_ft[1].max(1)]];
+    let mut root_rrv = [
+        vec![0i8; if river_compact { root_rv[0].max(1) } else { 1 }],
+        vec![0i8; if river_compact { root_rv[1].max(1) } else { 1 }],
+    ];
+    let mut root_sft = [vec![0u16; root_ft[0].max(1)], vec![0u16; root_ft[1].max(1)]];
+    let mut root_srv_u8 = [
+        vec![
+            0u8;
+            if river_compact && !river_mode.uses_u16_strat() {
+                root_rv[0].max(1)
+            } else {
+                1
+            }
+        ],
+        vec![
+            0u8;
+            if river_compact && !river_mode.uses_u16_strat() {
+                root_rv[1].max(1)
+            } else {
+                1
+            }
+        ],
+    ];
+    let mut root_srv_u16 = [
+        vec![
+            0u16;
+            if river_compact && river_mode.uses_u16_strat() {
+                root_rv[0].max(1)
+            } else {
+                1
+            }
+        ],
+        vec![
+            0u16;
+            if river_compact && river_mode.uses_u16_strat() {
+                root_rv[1].max(1)
+            } else {
+                1
+            }
+        ],
+    ];
+    let mut rscale_h = [vec![0f32; num_nodes], vec![0f32; num_nodes]];
+    let mut sscale_h = [vec![0f32; num_nodes], vec![0f32; num_nodes]];
+
+    for p in 0..2 {
+        let nh = plan.nh[p];
+        if !solver.regrets[p].is_blank() {
+            let Store::I16 { q, scale } = &solver.regrets[p] else {
+                return Err("paged HU GPU arenas require Storage::Compressed".into());
+            };
+            let q_sl = q.as_slice();
+            let sc_sl = scale.as_slice();
+            rscale_h[p].copy_from_slice(sc_sl);
+            let mut fbuf = Vec::new();
+            for (ni, node) in solver.spot.tree.nodes.iter().enumerate() {
+                if node.kind != crate::tree::KIND_ACTION || node.player as usize != p {
+                    continue;
+                }
+                let off = plan.node_data_off[ni];
+                if off == u64::MAX {
+                    continue;
+                }
+                let sw = plan.node_sweep[ni] as usize;
+                let len = node.num_children as usize * nh;
+                let h_off = node.data_offset as usize;
+                let d_off = off as usize;
+                if river_compact && node.street >= 2 {
+                    let max_v = sc_sl[ni];
+                    if !(max_v > 0.0) || !max_v.is_finite() {
+                        continue;
+                    }
+                    fbuf.resize(len, 0.0);
+                    unsafe {
+                        solver.regrets[p].read_f32(ni as u32, node.data_offset, len, &mut fbuf);
+                    }
+                    let dst_sl: &mut [i8] = if sw == 0 {
+                        &mut root_rrv[p][d_off..d_off + len]
+                    } else {
+                        let g = sw - 1;
+                        let base = host.reg_rv_off[g][p];
+                        let full =
+                            unsafe { host.reg_rv[p].slice_at_mut::<i8>(base, host.rv_len[g][p]) };
+                        &mut full[d_off..d_off + len]
+                    };
+                    for (dst, &v) in dst_sl.iter_mut().zip(fbuf.iter()) {
+                        if v != 0.0 && v.is_finite() {
+                            let ratio = (v.abs() / max_v).min(1.0);
+                            let q8 = (ratio.sqrt() * 127.0).round().clamp(0.0, 127.0) as i8;
+                            *dst = if v > 0.0 { q8 } else { -q8 };
+                        }
+                    }
+                } else if sw == 0 {
+                    root_rft[p][d_off..d_off + len].copy_from_slice(&q_sl[h_off..h_off + len]);
+                } else {
+                    let g = sw - 1;
+                    let base = host.reg_ft_off[g][p];
+                    let full =
+                        unsafe { host.reg_ft[p].slice_at_mut::<i16>(base, host.ft_len[g][p]) };
+                    full[d_off..d_off + len].copy_from_slice(&q_sl[h_off..h_off + len]);
+                }
+            }
+        }
+        if !solver.strat[p].is_blank() {
+            let Store::U16 { q, scale } = &solver.strat[p] else {
+                return Err("paged HU GPU arenas require Storage::Compressed".into());
+            };
+            let q_sl = q.as_slice();
+            let sc_sl = scale.as_slice();
+            sscale_h[p].copy_from_slice(sc_sl);
+            let mut fbuf = Vec::new();
+            for (ni, node) in solver.spot.tree.nodes.iter().enumerate() {
+                if node.kind != crate::tree::KIND_ACTION || node.player as usize != p {
+                    continue;
+                }
+                let off = plan.node_data_off[ni];
+                if off == u64::MAX {
+                    continue;
+                }
+                let sw = plan.node_sweep[ni] as usize;
+                let len = node.num_children as usize * nh;
+                let h_off = node.data_offset as usize;
+                let d_off = off as usize;
+                if river_compact && node.street >= 2 {
+                    if river_mode.uses_u16_strat() {
+                        if sw == 0 {
+                            root_srv_u16[p][d_off..d_off + len]
+                                .copy_from_slice(&q_sl[h_off..h_off + len]);
+                        } else {
+                            let g = sw - 1;
+                            let base = host.str_rv_off[g][p];
+                            let full = unsafe {
+                                host.str_rv[p].slice_at_mut::<u16>(base, host.rv_len[g][p])
+                            };
+                            full[d_off..d_off + len].copy_from_slice(&q_sl[h_off..h_off + len]);
+                        }
+                    } else {
+                        let max_v = sc_sl[ni];
+                        if !(max_v > 0.0) || !max_v.is_finite() {
+                            continue;
+                        }
+                        fbuf.resize(len, 0.0);
+                        unsafe {
+                            solver.strat[p].read_f32(ni as u32, node.data_offset, len, &mut fbuf);
+                        }
+                        let dst_sl: &mut [u8] = if sw == 0 {
+                            &mut root_srv_u8[p][d_off..d_off + len]
+                        } else {
+                            let g = sw - 1;
+                            let base = host.str_rv_off[g][p];
+                            let full = unsafe {
+                                host.str_rv[p].slice_at_mut::<u8>(base, host.rv_len[g][p])
+                            };
+                            &mut full[d_off..d_off + len]
+                        };
+                        for (dst, &v) in dst_sl.iter_mut().zip(fbuf.iter()) {
+                            if v > 0.0 && v.is_finite() {
+                                let ratio = (v / max_v).min(1.0);
+                                *dst = (ratio.sqrt() * 255.0).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                } else if sw == 0 {
+                    root_sft[p][d_off..d_off + len].copy_from_slice(&q_sl[h_off..h_off + len]);
+                } else {
+                    let g = sw - 1;
+                    let base = host.str_ft_off[g][p];
+                    let full =
+                        unsafe { host.str_ft[p].slice_at_mut::<u16>(base, host.ft_len[g][p]) };
+                    full[d_off..d_off + len].copy_from_slice(&q_sl[h_off..h_off + len]);
+                }
+            }
+        }
+    }
+
+    let root = HuArenaSlice {
+        reg_ft: [
+            stream.clone_htod(&root_rft[0]).map_err(e)?,
+            stream.clone_htod(&root_rft[1]).map_err(e)?,
+        ],
+        reg_rv: [
+            stream.clone_htod(&root_rrv[0]).map_err(e)?,
+            stream.clone_htod(&root_rrv[1]).map_err(e)?,
+        ],
+        str_ft: [
+            stream.clone_htod(&root_sft[0]).map_err(e)?,
+            stream.clone_htod(&root_sft[1]).map_err(e)?,
+        ],
+        str_rv: if river_mode.uses_u16_strat() {
+            [
+                DevRiverStrat::U16(stream.clone_htod(&root_srv_u16[0]).map_err(e)?),
+                DevRiverStrat::U16(stream.clone_htod(&root_srv_u16[1]).map_err(e)?),
+            ]
+        } else {
+            [
+                DevRiverStrat::U8(stream.clone_htod(&root_srv_u8[0]).map_err(e)?),
+                DevRiverStrat::U8(stream.clone_htod(&root_srv_u8[1]).map_err(e)?),
+            ]
+        },
+    };
+    let ring = [
+        HuArenaSlice::alloc_zeros(stream, max_ft, max_rv, river_mode)?,
+        HuArenaSlice::alloc_zeros(stream, max_ft, max_rv, river_mode)?,
+    ];
+    let rscale = [
+        stream.clone_htod(&rscale_h[0]).map_err(e)?,
+        stream.clone_htod(&rscale_h[1]).map_err(e)?,
+    ];
+    let sscale = [
+        stream.clone_htod(&sscale_h[0]).map_err(e)?,
+        stream.clone_htod(&sscale_h[1]).map_err(e)?,
+    ];
+    stream.synchronize().map_err(e)?;
+    let dma_stream = ctx.new_stream().map_err(e)?;
+    let ready_for_compute = [GpuEvent::new(ctx)?, GpuEvent::new(ctx)?];
+    let done_compute = [GpuEvent::new(ctx)?, GpuEvent::new(ctx)?];
+
+    Ok(HuPagedArenas {
+        root,
+        ring,
+        rscale,
+        sscale,
+        host,
+        node_sweep: plan.node_sweep.clone(),
+        dma_stream,
+        ready_for_compute,
+        done_compute,
+    })
 }
 
 /// The free villain's device arenas ("trust the read").
@@ -1082,6 +1785,7 @@ impl GpuSolver {
             river_compact: Some(false),
             river_mode: None,
             compact_reach: None,
+            paged_arenas: None,
         };
         Self::construct(solver, &o, true, None)
     }
@@ -1102,6 +1806,7 @@ impl GpuSolver {
             river_compact: Some(false),
             river_mode: None,
             compact_reach: None,
+            paged_arenas: None,
         };
         Self::construct(solver, &o, true, Some(ready))
     }
@@ -1123,24 +1828,23 @@ impl GpuSolver {
             crate::multiway::gpu::RiverMode::CompactSqrt => Some(HuRiverMode::CompactU8Sqrt),
         };
         let cr = crate::multiway::gpu::compact_reach_from_env_opt();
-        Self::new_auto_with_tuning(solver, budget_bytes, hu_rm, cr)
+        let paged = hu_paged_arenas_from_env();
+        Self::new_auto_with_tuning(solver, budget_bytes, hu_rm, cr, paged)
     }
 
-    /// Automatic GPU constructor supporting explicit river precision and `u16`
-    /// sqrt-companded reach on `Storage::Compressed`.
-    ///
-    /// When `river_mode` and `compact_reach` are both `None`, preserves the
-    /// upstream `f32` fallback order (resident `f32` -> low-memory grouped
-    /// `f32`, bit-identical arithmetic). When explicit quantized/compact tuning
-    /// is requested, prefers quantized arenas (`i16`/`u16` or `i8` river) and
-    /// `u16` reach, falling back to turn groups if resident does not fit.
+    /// Automatic GPU constructor supporting explicit river precision, `u16`
+    /// sqrt-companded reach, and pinned-RAM ring-buffer paging on
+    /// `Storage::Compressed`.
     pub fn new_auto_with_tuning(
         solver: &Solver,
         budget_bytes: u64,
         river_mode: Option<HuRiverMode>,
         compact_reach: Option<bool>,
+        paged_arenas: Option<bool>,
     ) -> Result<GpuSolver, String> {
-        let has_tuning = river_mode.is_some() || compact_reach == Some(true);
+        let paged = paged_arenas.or_else(hu_paged_arenas_from_env);
+        let has_tuning =
+            river_mode.is_some() || compact_reach == Some(true) || paged == Some(true);
         let no_blockers =
             solver.locks.is_empty() && !solver.has_fits() && solver.rnr_active().is_none();
         if has_tuning && solver.storage == crate::store::Storage::Compressed {
@@ -1151,11 +1855,14 @@ impl GpuSolver {
                 river_compact: Some(eff_rm.is_compact()),
                 river_mode: Some(eff_rm),
                 compact_reach: Some(eff_cr),
+                paged_arenas: paged,
                 max_cards_per_group: Some(0),
                 ..low_memory_options(Some(budget_bytes), None)
             };
-            if let Ok(gpu) = Self::with_options(solver, &q_res) {
-                return Ok(gpu);
+            if paged != Some(true) {
+                if let Ok(gpu) = Self::with_options(solver, &q_res) {
+                    return Ok(gpu);
+                }
             }
             if no_blockers {
                 let q_grp = HuGpuOptions {
@@ -1260,6 +1967,9 @@ impl GpuSolver {
             plan.regroup(&solver.spot, &layout, &groups)?;
             terminal_scratch = true;
         }
+        if choice.paged {
+            plan.assign_paged_offsets(&solver.spot);
+        }
         let full_arenas = choice.full_arenas;
         let (ctx, module) = shared_context_and_module()?;
         let stream = ctx.new_stream().map_err(e)?;
@@ -1345,95 +2055,119 @@ impl GpuSolver {
         let up64 = |v: &Vec<u64>| stream.clone_htod(v).map_err(e);
         let upf = |v: &Vec<f32>| stream.clone_htod(v).map_err(e);
 
-        let d_regrets = if quantized {
-            let (q0, rv0, s0) = arena_layout[0].upload_i16_compact(
-                &stream,
-                solver,
-                &solver.regrets[0],
-                zero_checks.as_ref().map(|c| &c[0]),
-            )?;
-            let (q1, rv1, s1) = arena_layout[1].upload_i16_compact(
-                &stream,
-                solver,
-                &solver.regrets[1],
-                zero_checks.as_ref().map(|c| &c[1]),
-            )?;
-            [
-                DevRegrets::I16 {
-                    q: q0,
-                    q_rv: rv0,
-                    scale: s0,
-                },
-                DevRegrets::I16 {
-                    q: q1,
-                    q_rv: rv1,
-                    scale: s1,
-                },
-            ]
+        let (d_regrets, d_strat, paged) = if choice.paged {
+            let pa = upload_hu_paged_arenas(&ctx, &stream, solver, &plan, river_mode)?;
+            let dummy_reg = |st: &Arc<CudaStream>| -> Result<DevRegrets, String> {
+                Ok(DevRegrets::I16 {
+                    q: st.alloc_zeros::<i16>(1).map_err(e)?,
+                    q_rv: st.alloc_zeros::<i8>(1).map_err(e)?,
+                    scale: st.alloc_zeros::<f32>(1).map_err(e)?,
+                })
+            };
+            let dummy_str = |st: &Arc<CudaStream>| -> Result<DevStrat, String> {
+                Ok(DevStrat::U16 {
+                    q: st.alloc_zeros::<u16>(1).map_err(e)?,
+                    q_rv: DevRiverStrat::U8(st.alloc_zeros::<u8>(1).map_err(e)?),
+                    scale: st.alloc_zeros::<f32>(1).map_err(e)?,
+                })
+            };
+            (
+                [dummy_reg(&stream)?, dummy_reg(&stream)?],
+                [dummy_str(&stream)?, dummy_str(&stream)?],
+                Some(Box::new(pa)),
+            )
         } else {
-            [
-                DevRegrets::F32(arena_layout[0].upload_prechecked(
+            let d_regrets = if quantized {
+                let (q0, rv0, s0) = arena_layout[0].upload_i16_compact(
                     &stream,
                     solver,
-                    0,
-                    0,
-                    h_staging.as_mut_slice(),
-                    zero_checks.as_ref().map(|checks| &checks[0]),
-                )?),
-                DevRegrets::F32(arena_layout[1].upload_prechecked(
+                    &solver.regrets[0],
+                    zero_checks.as_ref().map(|c| &c[0]),
+                )?;
+                let (q1, rv1, s1) = arena_layout[1].upload_i16_compact(
                     &stream,
                     solver,
-                    1,
-                    0,
-                    h_staging.as_mut_slice(),
-                    zero_checks.as_ref().map(|checks| &checks[1]),
-                )?),
-            ]
-        };
-        let d_strat = if quantized {
-            let (q0, rv0, s0) = arena_layout[0].upload_u16_compact(
-                &stream,
-                solver,
-                &solver.strat[0],
-                zero_checks.as_ref().map(|c| &c[2]),
-            )?;
-            let (q1, rv1, s1) = arena_layout[1].upload_u16_compact(
-                &stream,
-                solver,
-                &solver.strat[1],
-                zero_checks.as_ref().map(|c| &c[3]),
-            )?;
-            [
-                DevStrat::U16 {
-                    q: q0,
-                    q_rv: rv0,
-                    scale: s0,
-                },
-                DevStrat::U16 {
-                    q: q1,
-                    q_rv: rv1,
-                    scale: s1,
-                },
-            ]
-        } else {
-            [
-                DevStrat::F32(arena_layout[0].upload_prechecked(
+                    &solver.regrets[1],
+                    zero_checks.as_ref().map(|c| &c[1]),
+                )?;
+                [
+                    DevRegrets::I16 {
+                        q: q0,
+                        q_rv: rv0,
+                        scale: s0,
+                    },
+                    DevRegrets::I16 {
+                        q: q1,
+                        q_rv: rv1,
+                        scale: s1,
+                    },
+                ]
+            } else {
+                [
+                    DevRegrets::F32(arena_layout[0].upload_prechecked(
+                        &stream,
+                        solver,
+                        0,
+                        0,
+                        h_staging.as_mut_slice(),
+                        zero_checks.as_ref().map(|checks| &checks[0]),
+                    )?),
+                    DevRegrets::F32(arena_layout[1].upload_prechecked(
+                        &stream,
+                        solver,
+                        1,
+                        0,
+                        h_staging.as_mut_slice(),
+                        zero_checks.as_ref().map(|checks| &checks[1]),
+                    )?),
+                ]
+            };
+            let d_strat = if quantized {
+                let (q0, rv0, s0) = arena_layout[0].upload_u16_compact(
                     &stream,
                     solver,
-                    0,
-                    1,
-                    h_staging.as_mut_slice(),
-                    zero_checks.as_ref().map(|checks| &checks[2]),
-                )?),
-                DevStrat::F32(arena_layout[1].upload_prechecked(
+                    &solver.strat[0],
+                    zero_checks.as_ref().map(|c| &c[2]),
+                )?;
+                let (q1, rv1, s1) = arena_layout[1].upload_u16_compact(
                     &stream,
                     solver,
-                    1,
-                    1,
-                    h_staging.as_mut_slice(),
-                    zero_checks.as_ref().map(|checks| &checks[3]),
-                )?),
-            ]
+                    &solver.strat[1],
+                    zero_checks.as_ref().map(|c| &c[3]),
+                )?;
+                [
+                    DevStrat::U16 {
+                        q: q0,
+                        q_rv: rv0,
+                        scale: s0,
+                    },
+                    DevStrat::U16 {
+                        q: q1,
+                        q_rv: rv1,
+                        scale: s1,
+                    },
+                ]
+            } else {
+                [
+                    DevStrat::F32(arena_layout[0].upload_prechecked(
+                        &stream,
+                        solver,
+                        0,
+                        1,
+                        h_staging.as_mut_slice(),
+                        zero_checks.as_ref().map(|checks| &checks[2]),
+                    )?),
+                    DevStrat::F32(arena_layout[1].upload_prechecked(
+                        &stream,
+                        solver,
+                        1,
+                        1,
+                        h_staging.as_mut_slice(),
+                        zero_checks.as_ref().map(|checks| &checks[3]),
+                    )?),
+                ]
+            };
+            (d_regrets, d_strat, None)
         };
         let (lock_off, lock_off_free, lock_sigma) = build_lock_tables(solver);
         let rnr = solver.rnr_active();
@@ -1602,6 +2336,7 @@ impl GpuSolver {
             terminal_scratch,
             full_arenas,
             budget: None, // set below, once the initial uploads are done
+            paged,
             iteration: solver.iteration,
             algo: solver.algo,
             _ctx: ctx,
@@ -1693,7 +2428,7 @@ impl GpuSolver {
         }
         let _ = &disc;
         let sweeps = self.sweep_list();
-        if self.graphs.is_none() && self.iteration > 1 {
+        if self.paged.is_none() && self.graphs.is_none() && self.iteration > 1 {
             // First iteration ran eagerly (JIT warm); capture the sweeps
             // into CUDA graphs. Kernels read discounts from d_disc, so the
             // captured graphs stay valid for every later iteration.
@@ -1793,7 +2528,7 @@ impl GpuSolver {
         // Warm kernels eagerly once, then capture the fixed evaluation work.
         // Root copies remain on device until a single host download. Dot products
         // below retain the original f64 order and normalization exactly.
-        let roots = if !self.eval_warmed[key] {
+        let roots = if !self.eval_warmed[key] || self.paged.is_some() {
             // Preserve the original first-check path: very short solves should
             // not pay for device-to-device copy setup or graph instantiation.
             self.eval_down()?;
@@ -1889,18 +2624,26 @@ impl GpuSolver {
         } else {
             &self.d_lock_off
         };
-        let free_dev = self.d_free.as_ref().filter(|_| free);
-        let strat = |q: usize| match free_dev {
-            Some(f) if f.villain == q => f.strat.ptr(st),
-            _ => self.d_strat[q].ptr(st),
-        };
-        let strat_rv = |q: usize| match free_dev {
-            Some(f) if f.villain == q => f.strat.rv_ptr(st),
-            _ => self.d_strat[q].rv_ptr(st),
+        let (arenas, arenas_rv) = if let Some(paged) = &self.paged {
+            (
+                [paged.root.str_ft_ptr(0, st), paged.root.str_ft_ptr(1, st)],
+                [paged.root.str_rv_ptr(0, st), paged.root.str_rv_ptr(1, st)],
+            )
+        } else {
+            let free_dev = self.d_free.as_ref().filter(|_| free);
+            let strat = |q: usize| match free_dev {
+                Some(f) if f.villain == q => f.strat.ptr(st),
+                _ => self.d_strat[q].ptr(st),
+            };
+            let strat_rv = |q: usize| match free_dev {
+                Some(f) if f.villain == q => f.strat.rv_ptr(st),
+                _ => self.d_strat[q].rv_ptr(st),
+            };
+            ([strat(0), strat(1)], [strat_rv(0), strat_rv(1)])
         };
         DownArgs {
-            arenas: [strat(0), strat(1)],
-            arenas_rv: [strat_rv(0), strat_rv(1)],
+            arenas,
+            arenas_rv,
             kind: if self.quantized {
                 DownArenaKind::U16
             } else {
@@ -1949,6 +2692,67 @@ impl GpuSolver {
         let regroup = !self.groups_resident();
         if regroup && (opp_read || free) {
             return Err("trust the read is not supported with turn-grouped GPU sweeps".into());
+        }
+        if let Some(paged) = &self.paged {
+            let st = &self.stream;
+            let locks = dptr(&self.d_lock_off, st);
+            let own_reach = self.d_reach[p].ptr(st);
+            let opp_reach = self.d_reach[1 - p].ptr(st);
+            let down_base = self.eval_down_args(false);
+            let sscale_p = dptr(&paged.sscale[p], st);
+            let ng = self.sweeps.len() - 1;
+            paged.upload_group_eval(0, 0, self.river_mode)?;
+            paged.ready_for_compute[0].record(&paged.dma_stream)?;
+            for g in 0..ng {
+                let slot = g & 1;
+                if g + 1 < ng {
+                    let next_slot = (g + 1) & 1;
+                    paged.upload_group_eval(g + 1, next_slot, self.river_mode)?;
+                    paged.ready_for_compute[next_slot].record(&paged.dma_stream)?;
+                }
+                paged.ready_for_compute[slot].wait(st)?;
+                let rs = &paged.ring[slot];
+                let down_g = DownArgs {
+                    arenas: [rs.str_ft_ptr(0, st), rs.str_ft_ptr(1, st)],
+                    arenas_rv: [rs.str_rv_ptr(0, st), rs.str_rv_ptr(1, st)],
+                    ..down_base
+                };
+                let up_g = UpArgs {
+                    p,
+                    eval: Some(mode),
+                    terminals,
+                    regrets: 0,
+                    regrets_rv: 0,
+                    rscale: 0,
+                    strat: rs.str_ft_ptr(p, st),
+                    strat_rv: rs.str_rv_ptr(p, st),
+                    sscale: sscale_p,
+                    quantized: true,
+                    locks,
+                    own_reach,
+                    opp_reach,
+                };
+                self.down_sweep(g + 1, &down_g, &mut None)?;
+                self.up_sweep(g + 1, &up_g, &mut None)?;
+                paged.done_compute[slot].record(st)?;
+                paged.done_compute[slot].wait(&paged.dma_stream)?;
+            }
+            let up_root = UpArgs {
+                p,
+                eval: Some(mode),
+                terminals,
+                regrets: 0,
+                regrets_rv: 0,
+                rscale: 0,
+                strat: paged.root.str_ft_ptr(p, st),
+                strat_rv: paged.root.str_rv_ptr(p, st),
+                sscale: sscale_p,
+                quantized: true,
+                locks,
+                own_reach,
+                opp_reach,
+            };
+            return self.up_sweep(0, &up_root, &mut None);
         }
         let st = &self.stream;
         let locks = if free {
@@ -2670,6 +3474,83 @@ impl GpuSolver {
             down_nh[skip] = 0;
         }
 
+        if let Some(paged) = &self.paged {
+            let st = &self.stream;
+            let reach = [self.d_reach[0].ptr(st), self.d_reach[1].ptr(st)];
+            let locks = dptr(&self.d_lock_off, st);
+            let root_down = DownArgs {
+                arenas: [paged.root.reg_ft_ptr(0, st), paged.root.reg_ft_ptr(1, st)],
+                arenas_rv: [paged.root.reg_rv_ptr(0, st), paged.root.reg_rv_ptr(1, st)],
+                kind: DownArenaKind::I16,
+                locks,
+                reach,
+                nh: down_nh,
+            };
+            self.copy_root(reach, down_nh, &mut prof)?;
+            self.down_sweep(0, &root_down, &mut prof)?;
+
+            let rscale_p = dptr(&paged.rscale[p], st);
+            let sscale_p = dptr(&paged.sscale[p], st);
+            let ng = self.sweeps.len() - 1;
+            paged.upload_group_train(0, p, 0, self.river_mode)?;
+            paged.ready_for_compute[0].record(&paged.dma_stream)?;
+            for g in 0..ng {
+                let slot = g & 1;
+                if g + 1 < ng {
+                    let next_slot = (g + 1) & 1;
+                    paged.upload_group_train(g + 1, p, next_slot, self.river_mode)?;
+                    paged.ready_for_compute[next_slot].record(&paged.dma_stream)?;
+                }
+                paged.ready_for_compute[slot].wait(st)?;
+                let rs = &paged.ring[slot];
+                let down_g = DownArgs {
+                    arenas: [rs.reg_ft_ptr(0, st), rs.reg_ft_ptr(1, st)],
+                    arenas_rv: [rs.reg_rv_ptr(0, st), rs.reg_rv_ptr(1, st)],
+                    kind: DownArenaKind::I16,
+                    locks,
+                    reach,
+                    nh: [nh0, nh1],
+                };
+                let up_g = UpArgs {
+                    p,
+                    eval: None,
+                    terminals: true,
+                    regrets: rs.reg_ft_ptr(p, st),
+                    regrets_rv: rs.reg_rv_ptr(p, st),
+                    rscale: rscale_p,
+                    strat: rs.str_ft_ptr(p, st),
+                    strat_rv: rs.str_rv_ptr(p, st),
+                    sscale: sscale_p,
+                    quantized: true,
+                    locks,
+                    own_reach: reach[p],
+                    opp_reach: reach[1 - p],
+                };
+                self.down_sweep(g + 1, &down_g, &mut prof)?;
+                self.up_sweep(g + 1, &up_g, &mut prof)?;
+                paged.done_compute[slot].record(st)?;
+                paged.done_compute[slot].wait(&paged.dma_stream)?;
+                paged.download_group_train(g, p, slot, self.river_mode)?;
+            }
+            let up_root = UpArgs {
+                p,
+                eval: None,
+                terminals: true,
+                regrets: paged.root.reg_ft_ptr(p, st),
+                regrets_rv: paged.root.reg_rv_ptr(p, st),
+                rscale: rscale_p,
+                strat: paged.root.str_ft_ptr(p, st),
+                strat_rv: paged.root.str_rv_ptr(p, st),
+                sscale: sscale_p,
+                quantized: true,
+                locks,
+                own_reach: reach[p],
+                opp_reach: reach[1 - p],
+            };
+            self.up_sweep(0, &up_root, &mut prof)?;
+            return Ok(());
+        }
+
         let st = &self.stream;
         let reach = [self.d_reach[0].ptr(st), self.d_reach[1].ptr(st)];
         let root = {
@@ -3021,69 +3902,254 @@ impl GpuSolver {
         Ok(())
     }
 
-    /// Copy GPU arenas back into the CPU solver (for queries/BR/saves).
-    /// Works for both f32 and compressed CPU storage (encodes per node).
-    pub fn sync_to_cpu(&mut self, solver: &mut Solver) -> Result<(), String> {
+    fn sync_paged_to_cpu(
+        &self,
+        solver: &mut Solver,
+        want_reg: bool,
+        want_strat: bool,
+    ) -> Result<(), String> {
+        let paged = self.paged.as_ref().expect("paged arenas");
         self.stream.synchronize().map_err(e)?;
+        paged.dma_stream.synchronize().map_err(e)?;
+        let river_compact = self.river_compact;
+        let uses_u16_strat = self.river_mode.uses_u16_strat();
         for p in 0..2 {
-            match &self.d_regrets[p] {
-                DevRegrets::F32(dr) => {
-                    let len = dr.len();
-                    self.stream
-                        .memcpy_dtoh(dr, &mut self.h_staging.as_mut_slice()[..len])
-                        .map_err(e)?;
-                    self.stream.synchronize().map_err(e)?;
-                    self.arena_layout[p].write(solver, p, 0, &self.h_staging.as_slice()[..len]);
-                }
-                DevRegrets::I16 { q, q_rv, scale } => {
-                    let qh = self.stream.clone_dtoh(q).map_err(e)?;
-                    let rvh = if self.river_compact {
-                        self.stream.clone_dtoh(q_rv).map_err(e)?
+            let nh = self.nh[p] as usize;
+            if want_reg {
+                let Store::I16 { q, scale } = &solver.regrets[p] else {
+                    return Err("paged HU sync requires Storage::Compressed".into());
+                };
+                let r_scales = self.stream.clone_dtoh(&paged.rscale[p]).map_err(e)?;
+                let root_ft = self.stream.clone_dtoh(&paged.root.reg_ft[p]).map_err(e)?;
+                let root_rv = if river_compact {
+                    self.stream.clone_dtoh(&paged.root.reg_rv[p]).map_err(e)?
+                } else {
+                    Vec::new()
+                };
+                let mut fbuf = Vec::new();
+                for (ni, node) in solver.spot.tree.nodes.iter().enumerate() {
+                    if node.kind != crate::tree::KIND_ACTION || node.player as usize != p {
+                        continue;
+                    }
+                    let len = node.num_children as usize * nh;
+                    let off = self.h_node_data_off[ni];
+                    if off == u64::MAX {
+                        unsafe {
+                            q.slice(node.data_offset, len).fill(0);
+                            scale.write_at(ni, 0.0);
+                        }
+                        continue;
+                    }
+                    let sw = paged.node_sweep[ni] as usize;
+                    let d_off = off as usize;
+                    if river_compact && node.street >= 2 {
+                        let max_v = r_scales[ni];
+                        let src: &[i8] = if sw == 0 {
+                            &root_rv[d_off..d_off + len]
+                        } else {
+                            let g = sw - 1;
+                            let base = paged.host.reg_rv_off[g][p];
+                            let full = unsafe {
+                                paged.host.reg_rv[p].slice_at::<i8>(base, paged.host.rv_len[g][p])
+                            };
+                            &full[d_off..d_off + len]
+                        };
+                        fbuf.resize(len, 0.0);
+                        if max_v > 0.0 && max_v.is_finite() {
+                            for (dst, &q8) in fbuf.iter_mut().zip(src.iter()) {
+                                let t = q8 as f32 * (1.0 / 127.0);
+                                *dst = t * t.abs() * max_v;
+                            }
+                        } else {
+                            fbuf.fill(0.0);
+                        }
+                        unsafe {
+                            solver.regrets[p].write_f32(ni as u32, node.data_offset, len, &fbuf);
+                        }
                     } else {
-                        Vec::new()
-                    };
-                    let sh = self.stream.clone_dtoh(scale).map_err(e)?;
-                    self.arena_layout[p].write_i16_compact(
-                        &solver.regrets[p],
-                        &qh,
-                        &rvh,
-                        &sh,
-                        self.nh[p] as usize,
-                    );
+                        let src: &[i16] = if sw == 0 {
+                            &root_ft[d_off..d_off + len]
+                        } else {
+                            let g = sw - 1;
+                            let base = paged.host.reg_ft_off[g][p];
+                            let full = unsafe {
+                                paged.host.reg_ft[p].slice_at::<i16>(base, paged.host.ft_len[g][p])
+                            };
+                            &full[d_off..d_off + len]
+                        };
+                        unsafe {
+                            q.slice(node.data_offset, len).copy_from_slice(src);
+                            scale.write_at(ni, r_scales[ni]);
+                        }
+                    }
                 }
             }
-            match &self.d_strat[p] {
-                DevStrat::F32(ds) => {
-                    let len = ds.len();
-                    self.stream
-                        .memcpy_dtoh(ds, &mut self.h_staging.as_mut_slice()[..len])
-                        .map_err(e)?;
-                    self.stream.synchronize().map_err(e)?;
-                    self.arena_layout[p].write(solver, p, 1, &self.h_staging.as_slice()[..len]);
-                }
-                DevStrat::U16 { q, q_rv, scale } => {
-                    let qh = self.stream.clone_dtoh(q).map_err(e)?;
-                    let (rv_u8, rv_u16) = if self.river_compact {
-                        match q_rv {
-                            DevRiverStrat::U8(b) => {
-                                (self.stream.clone_dtoh(b).map_err(e)?, Vec::new())
+            if want_strat {
+                let Store::U16 { q, scale } = &solver.strat[p] else {
+                    return Err("paged HU sync requires Storage::Compressed".into());
+                };
+                let s_scales = self.stream.clone_dtoh(&paged.sscale[p]).map_err(e)?;
+                let root_ft = self.stream.clone_dtoh(&paged.root.str_ft[p]).map_err(e)?;
+                let (root_rv_u8, root_rv_u16) = if river_compact {
+                    match &paged.root.str_rv[p] {
+                        DevRiverStrat::U8(b) => {
+                            (self.stream.clone_dtoh(b).map_err(e)?, Vec::new())
+                        }
+                        DevRiverStrat::U16(b) => {
+                            (Vec::new(), self.stream.clone_dtoh(b).map_err(e)?)
+                        }
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let mut fbuf = Vec::new();
+                for (ni, node) in solver.spot.tree.nodes.iter().enumerate() {
+                    if node.kind != crate::tree::KIND_ACTION || node.player as usize != p {
+                        continue;
+                    }
+                    let len = node.num_children as usize * nh;
+                    let off = self.h_node_data_off[ni];
+                    if off == u64::MAX {
+                        unsafe {
+                            q.slice(node.data_offset, len).fill(0);
+                            scale.write_at(ni, 0.0);
+                        }
+                        continue;
+                    }
+                    let sw = paged.node_sweep[ni] as usize;
+                    let d_off = off as usize;
+                    if river_compact && node.street >= 2 {
+                        if uses_u16_strat {
+                            let src: &[u16] = if sw == 0 {
+                                &root_rv_u16[d_off..d_off + len]
+                            } else {
+                                let g = sw - 1;
+                                let base = paged.host.str_rv_off[g][p];
+                                let full = unsafe {
+                                    paged.host.str_rv[p]
+                                        .slice_at::<u16>(base, paged.host.rv_len[g][p])
+                                };
+                                &full[d_off..d_off + len]
+                            };
+                            unsafe {
+                                q.slice(node.data_offset, len).copy_from_slice(src);
+                                scale.write_at(ni, s_scales[ni]);
                             }
-                            DevRiverStrat::U16(b) => {
-                                (Vec::new(), self.stream.clone_dtoh(b).map_err(e)?)
+                        } else {
+                            let max_v = s_scales[ni];
+                            let src: &[u8] = if sw == 0 {
+                                &root_rv_u8[d_off..d_off + len]
+                            } else {
+                                let g = sw - 1;
+                                let base = paged.host.str_rv_off[g][p];
+                                let full = unsafe {
+                                    paged.host.str_rv[p]
+                                        .slice_at::<u8>(base, paged.host.rv_len[g][p])
+                                };
+                                &full[d_off..d_off + len]
+                            };
+                            fbuf.resize(len, 0.0);
+                            if max_v > 0.0 && max_v.is_finite() {
+                                for (dst, &q8) in fbuf.iter_mut().zip(src.iter()) {
+                                    let t = q8 as f32 * (1.0 / 255.0);
+                                    *dst = t * t * max_v;
+                                }
+                            } else {
+                                fbuf.fill(0.0);
+                            }
+                            unsafe {
+                                solver.strat[p].write_f32(ni as u32, node.data_offset, len, &fbuf);
                             }
                         }
                     } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    let sh = self.stream.clone_dtoh(scale).map_err(e)?;
-                    self.arena_layout[p].write_u16_compact(
-                        &solver.strat[p],
-                        &qh,
-                        &rv_u8,
-                        &rv_u16,
-                        &sh,
-                        self.nh[p] as usize,
-                    );
+                        let src: &[u16] = if sw == 0 {
+                            &root_ft[d_off..d_off + len]
+                        } else {
+                            let g = sw - 1;
+                            let base = paged.host.str_ft_off[g][p];
+                            let full = unsafe {
+                                paged.host.str_ft[p].slice_at::<u16>(base, paged.host.ft_len[g][p])
+                            };
+                            &full[d_off..d_off + len]
+                        };
+                        unsafe {
+                            q.slice(node.data_offset, len).copy_from_slice(src);
+                            scale.write_at(ni, s_scales[ni]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy GPU arenas back into the CPU solver (for queries/BR/saves).
+    /// Works for both f32 and compressed CPU storage (encodes per node).
+    pub fn sync_to_cpu(&mut self, solver: &mut Solver) -> Result<(), String> {
+        if self.paged.is_some() {
+            self.sync_paged_to_cpu(solver, true, true)?;
+        } else {
+            self.stream.synchronize().map_err(e)?;
+            for p in 0..2 {
+                match &self.d_regrets[p] {
+                    DevRegrets::F32(dr) => {
+                        let len = dr.len();
+                        self.stream
+                            .memcpy_dtoh(dr, &mut self.h_staging.as_mut_slice()[..len])
+                            .map_err(e)?;
+                        self.stream.synchronize().map_err(e)?;
+                        self.arena_layout[p].write(solver, p, 0, &self.h_staging.as_slice()[..len]);
+                    }
+                    DevRegrets::I16 { q, q_rv, scale } => {
+                        let qh = self.stream.clone_dtoh(q).map_err(e)?;
+                        let rvh = if self.river_compact {
+                            self.stream.clone_dtoh(q_rv).map_err(e)?
+                        } else {
+                            Vec::new()
+                        };
+                        let sh = self.stream.clone_dtoh(scale).map_err(e)?;
+                        self.arena_layout[p].write_i16_compact(
+                            &solver.regrets[p],
+                            &qh,
+                            &rvh,
+                            &sh,
+                            self.nh[p] as usize,
+                        );
+                    }
+                }
+                match &self.d_strat[p] {
+                    DevStrat::F32(ds) => {
+                        let len = ds.len();
+                        self.stream
+                            .memcpy_dtoh(ds, &mut self.h_staging.as_mut_slice()[..len])
+                            .map_err(e)?;
+                        self.stream.synchronize().map_err(e)?;
+                        self.arena_layout[p].write(solver, p, 1, &self.h_staging.as_slice()[..len]);
+                    }
+                    DevStrat::U16 { q, q_rv, scale } => {
+                        let qh = self.stream.clone_dtoh(q).map_err(e)?;
+                        let (rv_u8, rv_u16) = if self.river_compact {
+                            match q_rv {
+                                DevRiverStrat::U8(b) => {
+                                    (self.stream.clone_dtoh(b).map_err(e)?, Vec::new())
+                                }
+                                DevRiverStrat::U16(b) => {
+                                    (Vec::new(), self.stream.clone_dtoh(b).map_err(e)?)
+                                }
+                            }
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        let sh = self.stream.clone_dtoh(scale).map_err(e)?;
+                        self.arena_layout[p].write_u16_compact(
+                            &solver.strat[p],
+                            &qh,
+                            &rv_u8,
+                            &rv_u16,
+                            &sh,
+                            self.nh[p] as usize,
+                        );
+                    }
                 }
             }
         }
@@ -3100,40 +4166,44 @@ impl GpuSolver {
     /// Copy only the cumulative strategy back — all that exploitability
     /// checks and strategy queries need; half the PCIe traffic.
     pub fn sync_strategy(&mut self, solver: &mut Solver) -> Result<(), String> {
-        self.stream.synchronize().map_err(e)?;
-        for p in 0..2 {
-            match &self.d_strat[p] {
-                DevStrat::F32(ds) => {
-                    let len = ds.len();
-                    self.stream
-                        .memcpy_dtoh(ds, &mut self.h_staging.as_mut_slice()[..len])
-                        .map_err(e)?;
-                    self.stream.synchronize().map_err(e)?;
-                    self.arena_layout[p].write(solver, p, 1, &self.h_staging.as_slice()[..len]);
-                }
-                DevStrat::U16 { q, q_rv, scale } => {
-                    let qh = self.stream.clone_dtoh(q).map_err(e)?;
-                    let (rv_u8, rv_u16) = if self.river_compact {
-                        match q_rv {
-                            DevRiverStrat::U8(b) => {
-                                (self.stream.clone_dtoh(b).map_err(e)?, Vec::new())
+        if self.paged.is_some() {
+            self.sync_paged_to_cpu(solver, false, true)?;
+        } else {
+            self.stream.synchronize().map_err(e)?;
+            for p in 0..2 {
+                match &self.d_strat[p] {
+                    DevStrat::F32(ds) => {
+                        let len = ds.len();
+                        self.stream
+                            .memcpy_dtoh(ds, &mut self.h_staging.as_mut_slice()[..len])
+                            .map_err(e)?;
+                        self.stream.synchronize().map_err(e)?;
+                        self.arena_layout[p].write(solver, p, 1, &self.h_staging.as_slice()[..len]);
+                    }
+                    DevStrat::U16 { q, q_rv, scale } => {
+                        let qh = self.stream.clone_dtoh(q).map_err(e)?;
+                        let (rv_u8, rv_u16) = if self.river_compact {
+                            match q_rv {
+                                DevRiverStrat::U8(b) => {
+                                    (self.stream.clone_dtoh(b).map_err(e)?, Vec::new())
+                                }
+                                DevRiverStrat::U16(b) => {
+                                    (Vec::new(), self.stream.clone_dtoh(b).map_err(e)?)
+                                }
                             }
-                            DevRiverStrat::U16(b) => {
-                                (Vec::new(), self.stream.clone_dtoh(b).map_err(e)?)
-                            }
-                        }
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    let sh = self.stream.clone_dtoh(scale).map_err(e)?;
-                    self.arena_layout[p].write_u16_compact(
-                        &solver.strat[p],
-                        &qh,
-                        &rv_u8,
-                        &rv_u16,
-                        &sh,
-                        self.nh[p] as usize,
-                    );
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        let sh = self.stream.clone_dtoh(scale).map_err(e)?;
+                        self.arena_layout[p].write_u16_compact(
+                            &solver.strat[p],
+                            &qh,
+                            &rv_u8,
+                            &rv_u16,
+                            &sh,
+                            self.nh[p] as usize,
+                        );
+                    }
                 }
             }
         }
@@ -3149,32 +4219,36 @@ impl GpuSolver {
     /// or `solver.iteration` (half the PCIe traffic; used when falling back
     /// after an in-place lock update or for regret-only warm-start handoffs).
     pub fn sync_regrets(&mut self, solver: &mut Solver) -> Result<(), String> {
-        self.stream.synchronize().map_err(e)?;
-        for p in 0..2 {
-            match &self.d_regrets[p] {
-                DevRegrets::F32(dr) => {
-                    let len = dr.len();
-                    self.stream
-                        .memcpy_dtoh(dr, &mut self.h_staging.as_mut_slice()[..len])
-                        .map_err(e)?;
-                    self.stream.synchronize().map_err(e)?;
-                    self.arena_layout[p].write(solver, p, 0, &self.h_staging.as_slice()[..len]);
-                }
-                DevRegrets::I16 { q, q_rv, scale } => {
-                    let qh = self.stream.clone_dtoh(q).map_err(e)?;
-                    let rvh = if self.river_compact {
-                        self.stream.clone_dtoh(q_rv).map_err(e)?
-                    } else {
-                        Vec::new()
-                    };
-                    let sh = self.stream.clone_dtoh(scale).map_err(e)?;
-                    self.arena_layout[p].write_i16_compact(
-                        &solver.regrets[p],
-                        &qh,
-                        &rvh,
-                        &sh,
-                        self.nh[p] as usize,
-                    );
+        if self.paged.is_some() {
+            self.sync_paged_to_cpu(solver, true, false)?;
+        } else {
+            self.stream.synchronize().map_err(e)?;
+            for p in 0..2 {
+                match &self.d_regrets[p] {
+                    DevRegrets::F32(dr) => {
+                        let len = dr.len();
+                        self.stream
+                            .memcpy_dtoh(dr, &mut self.h_staging.as_mut_slice()[..len])
+                            .map_err(e)?;
+                        self.stream.synchronize().map_err(e)?;
+                        self.arena_layout[p].write(solver, p, 0, &self.h_staging.as_slice()[..len]);
+                    }
+                    DevRegrets::I16 { q, q_rv, scale } => {
+                        let qh = self.stream.clone_dtoh(q).map_err(e)?;
+                        let rvh = if self.river_compact {
+                            self.stream.clone_dtoh(q_rv).map_err(e)?
+                        } else {
+                            Vec::new()
+                        };
+                        let sh = self.stream.clone_dtoh(scale).map_err(e)?;
+                        self.arena_layout[p].write_i16_compact(
+                            &solver.regrets[p],
+                            &qh,
+                            &rvh,
+                            &sh,
+                            self.nh[p] as usize,
+                        );
+                    }
                 }
             }
         }
@@ -3199,15 +4273,31 @@ impl GpuSolver {
 
     /// Block until all queued GPU work is done (for timing).
     pub fn synchronize(&self) -> Result<(), String> {
-        self.stream.synchronize().map_err(e)
+        self.stream.synchronize().map_err(e)?;
+        if let Some(p) = &self.paged {
+            p.dma_stream.synchronize().map_err(e)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_paged(&self) -> bool {
+        self.paged.is_some()
+    }
+
+    pub fn pinned_host_bytes(&self) -> u64 {
+        self.paged.as_ref().map_or(0, |p| p.host.pinned_bytes)
     }
 
     /// Device bytes currently allocated, by class (from the live buffers).
     pub fn device_bytes(&self) -> HuGpuBytes {
         let b = |n: usize| n as u64;
-        let arenas = (0..2)
-            .map(|p| b(self.d_regrets[p].num_bytes() + self.d_strat[p].num_bytes()))
-            .sum();
+        let arenas = if let Some(p) = &self.paged {
+            p.device_bytes()
+        } else {
+            (0..2)
+                .map(|p| b(self.d_regrets[p].num_bytes() + self.d_strat[p].num_bytes()))
+                .sum()
+        };
         let reach = b(self.d_reach[0].num_bytes() + self.d_reach[1].num_bytes());
         let mut read = self.d_reach_read.as_ref().map_or(0, |r| b(r.num_bytes()));
         if let Some(f) = &self.d_free {
@@ -3291,8 +4381,15 @@ impl GpuSolver {
             HuRiverMode::CompactU8Sqrt => ", i8/u8 sqrt river",
         };
         let reach_str = if self.compact_reach { ", u16 reach" } else { "" };
+        let paged_str = match &self.paged {
+            Some(p) => format!(
+                ", paged ({:.2} GB pinned RAM)",
+                p.host.pinned_bytes as f64 / 1e9
+            ),
+            None => String::new(),
+        };
         format!(
-            "{} {} arenas{river_str}{reach_str}, terminal cfv {}{groups}, {:.2} GB on device",
+            "{} {} arenas{river_str}{reach_str}{paged_str}, terminal cfv {}{groups}, {:.2} GB on device",
             if self.quantized { "i16/u16" } else { "f32" },
             if self.full_arenas { "full" } else { "compact" },
             if self.terminal_scratch {
@@ -5384,5 +6481,75 @@ mod tests {
         g_f32.sync_to_cpu(&mut base).unwrap();
         let cpu_f32 = base.exploitability() / pot * 100.0;
         assert!((pct_f32 - cpu_f32).abs() < 0.05);
+    }
+
+    #[test]
+    fn gpu_hu_paged_matches_resident() {
+        let base_s = scratch_solver("KsQs2d", 0.0);
+        let spot = base_s.spot.clone();
+        let pot = spot.tree.config.starting_pot;
+        for (label, mode, compact_reach) in [
+            ("exact16", HuRiverMode::Exact16, false),
+            ("i8_u16_r16", HuRiverMode::I8RegretU16Strat, true),
+            ("compact_sqrt_r16", HuRiverMode::CompactU8Sqrt, true),
+        ] {
+            let mut s_res = Solver::with_storage(spot.clone(), crate::store::Storage::Compressed);
+            let mut s_pg = Solver::with_storage(spot.clone(), crate::store::Storage::Compressed);
+            let res_opts = HuGpuOptions {
+                budget_bytes: None,
+                terminal_scratch: Some(true),
+                full_arenas: Some(false),
+                max_cards_per_group: Some(0),
+                quantized_arenas: Some(true),
+                river_compact: Some(mode.is_compact()),
+                river_mode: Some(mode),
+                compact_reach: Some(compact_reach),
+                paged_arenas: Some(false),
+            };
+            let pg_opts = HuGpuOptions {
+                max_cards_per_group: Some(4),
+                paged_arenas: Some(true),
+                ..res_opts.clone()
+            };
+            let mut g_res = GpuSolver::with_options(&s_res, &res_opts).expect("resident");
+            let mut g_pg = GpuSolver::with_options(&s_pg, &pg_opts).expect("paged");
+            assert!(!g_res.is_paged());
+            assert!(g_pg.is_paged());
+            assert!(g_pg.pinned_host_bytes() > 0);
+            assert!(
+                g_pg.device_bytes().arenas < g_res.device_bytes().arenas,
+                "{label}: paged arenas {} >= resident {}",
+                g_pg.device_bytes().arenas,
+                g_res.device_bytes().arenas
+            );
+            for _ in 0..30 {
+                g_res.iterate().unwrap();
+                g_pg.iterate().unwrap();
+            }
+            let e_res = g_res.exploitability(&s_res).unwrap() / pot * 100.0;
+            let e_pg = g_pg.exploitability(&s_pg).unwrap() / pot * 100.0;
+            println!(
+                "HU paged parity [{label}]: res={e_res:.4}% pg={e_pg:.4}% | {}",
+                g_pg.describe()
+            );
+            assert!(
+                (e_res - e_pg).abs() < 0.05,
+                "{label}: resident {e_res:.4}% vs paged {e_pg:.4}%"
+            );
+            g_res.sync_to_cpu(&mut s_res).unwrap();
+            g_pg.sync_to_cpu(&mut s_pg).unwrap();
+            s_res.ensure_symmetric();
+            s_pg.ensure_symmetric();
+            let cpu_res = s_res.exploitability() / pot * 100.0;
+            let cpu_pg = s_pg.exploitability() / pot * 100.0;
+            assert!(
+                (cpu_pg - e_pg).abs() < 0.02,
+                "{label}: paged GPU {e_pg:.4}% vs synced CPU {cpu_pg:.4}%"
+            );
+            assert!(
+                (cpu_res - cpu_pg).abs() < 0.05,
+                "{label}: resident CPU {cpu_res:.4}% vs paged CPU {cpu_pg:.4}%"
+            );
+        }
     }
 }

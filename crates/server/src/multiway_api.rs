@@ -421,6 +421,11 @@ struct SolveRequest {
     #[serde(default)]
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     compact_reach: Option<bool>,
+    /// Stream compressed GPU turn/river arenas through a 2-slot VRAM ring
+    /// buffer backed by pinned host RAM (`None` = auto fallback).
+    #[serde(default)]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    paged_arenas: Option<bool>,
 }
 fn default_iters() -> u32 {
     1000
@@ -533,6 +538,7 @@ fn run(
                 None => None,
             },
             compact_reach: req.compact_reach,
+            paged_arenas: req.paged_arenas,
             ..Default::default()
         };
         let gpu = {

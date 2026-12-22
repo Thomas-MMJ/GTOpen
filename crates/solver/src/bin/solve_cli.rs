@@ -24,6 +24,7 @@
 //!                            GPU options are set)
 //!   SOLVER_RIVER_MODE=exact|i8_u16|compact  GPU river precision (or `--river-mode`)
 //!   SOLVER_COMPACT_REACH=0|1 u16 sqrt-companded GPU reach (or `--compact-reach`)
+//!   SOLVER_PAGED_ARENAS=0|1  pinned-RAM 2-slot ring-buffer arena paging (or `--paged-arenas`)
 //!   GTOPEN_GPU_TURN=0        let GPU solves of several solve-cli processes overlap
 //!                            (default: they take turns on a card, see gpu_turn.rs)
 //!   SOLVER_GPU_MAX_CARDS_PER_GROUP=k|auto  opt-in turn-grouped GPU layout for
@@ -115,6 +116,7 @@ impl EnvOpts {
 struct CliGpuOpts {
     river_mode: Option<String>,
     compact_reach: Option<bool>,
+    paged_arenas: Option<bool>,
 }
 
 impl CliGpuOpts {
@@ -137,11 +139,23 @@ impl CliGpuOpts {
                 }
             }
         }
+        if out.paged_arenas.is_none() {
+            if let Ok(v) = std::env::var("SOLVER_PAGED_ARENAS") {
+                let t = v.trim();
+                if t == "1" || t.eq_ignore_ascii_case("true") {
+                    out.paged_arenas = Some(true);
+                } else if t == "0" || t.eq_ignore_ascii_case("false") {
+                    out.paged_arenas = Some(false);
+                }
+            }
+        }
         Ok(out)
     }
 
     fn has_tuning(&self) -> bool {
-        self.river_mode.is_some() || self.compact_reach.is_some()
+        self.river_mode.is_some()
+            || self.compact_reach.is_some()
+            || self.paged_arenas.is_some()
     }
 }
 
@@ -363,6 +377,7 @@ usage: solve-cli <config.json> [max_iterations] [target_exploit_pct] [--save PAT
 GPU options (with SOLVER_GPU=1):
   --river-mode <exact|i8_u16|compact>   river arena precision (default compact)
   --compact-reach / --no-compact-reach  u16 sqrt-companded GPU reach (default on)
+  --paged-arenas / --no-paged-arenas    pinned-RAM ring-buffer arena paging (default auto)
 
 defaults: max_iterations 300 for a fresh solve and batch, 1000 for realization;
 resume iteration_delta 300, added to the save's iteration; target_exploit_pct 0.3.
@@ -420,6 +435,8 @@ fn parse(rest: &[String]) -> Result<Opts, String> {
                 }
                 "--compact-reach" => gpu.compact_reach = Some(true),
                 "--no-compact-reach" => gpu.compact_reach = Some(false),
+                "--paged-arenas" => gpu.paged_arenas = Some(true),
+                "--no-paged-arenas" => gpu.paged_arenas = Some(false),
                 _ if a.starts_with("--") => return Err(format!("unknown option {a}\n{USAGE}")),
                 _ => positional.push(a),
             }
@@ -993,6 +1010,9 @@ fn run_gpu(solver: &mut Solver, opts: &RunOptions, cli_gpu: &CliGpuOpts) {
             if let Some(cr) = cli_gpu.compact_reach {
                 o.compact_reach = Some(cr);
             }
+            if let Some(pg) = cli_gpu.paged_arenas {
+                o.paged_arenas = Some(pg);
+            }
             build_grouped(solver, &o)
         }
         None if cli_gpu.has_tuning() => solver::gpu::GpuSolver::new_auto_with_tuning(
@@ -1000,6 +1020,7 @@ fn run_gpu(solver: &mut Solver, opts: &RunOptions, cli_gpu: &CliGpuOpts) {
             budget,
             river_mode,
             cli_gpu.compact_reach,
+            cli_gpu.paged_arenas,
         ),
         None => solver::gpu::GpuSolver::new(solver),
     };
@@ -1340,23 +1361,26 @@ mod tests {
     }
 
     #[test]
-    fn gpu_flags_parse_river_mode_and_compact_reach() {
+    fn gpu_flags_parse_river_mode_compact_reach_and_paged() {
         let o = parse_args(&[
             "spot.json",
             "200",
             "--river-mode",
             "i8_u16",
             "--no-compact-reach",
+            "--paged-arenas",
         ])
         .unwrap();
         assert_eq!(o.iterations, 200);
         assert_eq!(o.gpu.river_mode.as_deref(), Some("i8_u16"));
         assert_eq!(o.gpu.compact_reach, Some(false));
+        assert_eq!(o.gpu.paged_arenas, Some(true));
         assert!(o.gpu.has_tuning());
 
-        let o2 = parse_args(&["spot.json", "--compact-reach"]).unwrap();
+        let o2 = parse_args(&["spot.json", "--compact-reach", "--no-paged-arenas"]).unwrap();
         assert_eq!(o2.gpu.river_mode, None);
         assert_eq!(o2.gpu.compact_reach, Some(true));
+        assert_eq!(o2.gpu.paged_arenas, Some(false));
 
         let err = parse_args(&["spot.json", "--river-mode"]).unwrap_err();
         assert!(err.contains("--river-mode needs a value"), "{err}");
